@@ -118,43 +118,25 @@ local StylePresets = {
 		NoHesiFullGas = false,
 		CommitBonus = 48,
 	},
-	HIGH_SPEED_SMOOTH = {
-		PassMargin = 1.45,
-		PlayerExtraMargin = 1.35,
-		ActionZoneTime = 1.45,
-		ActionZoneMin = 82,
-		ActionZoneMax = 190,
-		LookaheadScale = 0.28,
-		CutLookaheadScale = 0.17,
-		CruiseMaxAngle = 0.32,
-		CutMaxAngle = 0.52,
-		SteerSlewRate = 6.2,
-		AlignResp = 28,
-		MaxYawRate = 4.4,
-		LatVelocityAssist = 0.92,
-		BrakeTTC = 0.68,
-		AccelRate = 145,
-		NoHesiFullGas = true,
-		CommitBonus = 62,
-	},
 	NO_HESI = {
-		PassMargin = 1.45,
-		PlayerExtraMargin = 1.35,
-		ActionZoneTime = 1.45,
-		ActionZoneMin = 82,
-		ActionZoneMax = 190,
-		LookaheadScale = 0.28,
-		CutLookaheadScale = 0.17,
-		CruiseMaxAngle = 0.32,
-		CutMaxAngle = 0.52,
-		SteerSlewRate = 6.2,
-		AlignResp = 28,
-		MaxYawRate = 4.4,
-		LatVelocityAssist = 0.92,
-		BrakeTTC = 0.68,
-		AccelRate = 145,
+		-- Margin lebih besar dan horizon lebih panjang agar keputusan menyalip dibuat lebih awal.
+		PassMargin = 2.8,
+		PlayerExtraMargin = 2.2,
+		ActionZoneTime = 2.05,
+		ActionZoneMin = 110,
+		ActionZoneMax = 360,
+		LookaheadScale = 0.44,
+		CutLookaheadScale = 0.30,
+		CruiseMaxAngle = 0.30,
+		CutMaxAngle = 0.46,
+		SteerSlewRate = 5.4,
+		AlignResp = 25,
+		MaxYawRate = 3.8,
+		LatVelocityAssist = 0.82,
+		BrakeTTC = 1.00,
+		AccelRate = 230,
 		NoHesiFullGas = true,
-		CommitBonus = 62,
+		CommitBonus = 82,
 	},
 }
 
@@ -375,7 +357,6 @@ local nextAdvisorState = "CLEAR"
 local centerGapText = "-"
 
 local smoothedSteerAngle = 0
-local smoothedSteerRate = 0 -- Kecepatan perubahan sudut setir khusus HIGH_SPEED_SMOOTH
 local statusText = "STANDBY"
 local trafficDensity = 0
 local npcCount = 0
@@ -611,7 +592,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -46, 1, 0)
 titleLbl.Position = UDim2.fromOffset(12, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "TESLA FSD v15 // SIDE-BY-SIDE FARM + POLICE EVADE"
+titleLbl.Text = "TESLA FSD v15.1 // NO-HESI PRO + FAST SIDE FARM"
 titleLbl.TextColor3 = Color3.fromRGB(95, 225, 255)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
@@ -1176,7 +1157,6 @@ local function cleanupActuator()
 	end
 	attachedRoot = nil
 	smoothedSteerAngle = 0
-	smoothedSteerRate = 0
 end
 
 local function ensureActuator(root: BasePart, resp: number): AlignOrientation
@@ -1289,7 +1269,6 @@ local function resetLocks()
 	nextAdvisorFrac = curF
 	primaryIsCutting = false
 	smoothedSteerAngle = 0
-	smoothedSteerRate = 0
 	wallState.active = false
 	wallState.mode = "OFF"
 	wallState.model = nil
@@ -1309,16 +1288,13 @@ local function refreshButtons()
 		toggleBtn.Text = "AUTOPILOT: OFF  [RightAlt]"
 		cleanupActuator()
 	end
-	styleBtn.Text = (Config.DrivingStyle == "HIGH_SPEED_SMOOTH") and "HI-SPEED SMOOTH" or Config.DrivingStyle
+	styleBtn.Text = Config.DrivingStyle
 	modeBtn.Text = (Config.Mode == "SIDE_FARM") and "MODE 2: SIDE-BY-SIDE FARM [ON]" or "MODE 1: DRIVE / OVERTAKE"
 	modeBtn.BackgroundColor3 = (Config.Mode == "SIDE_FARM") and Color3.fromRGB(32, 105, 72) or Color3.fromRGB(28, 68, 88)
 	modeBtn.TextColor3 = (Config.Mode == "SIDE_FARM") and Color3.fromRGB(155, 255, 190) or Color3.fromRGB(145, 230, 255)
 	if Config.DrivingStyle == "NO_HESI" then
 		styleBtn.BackgroundColor3 = Color3.fromRGB(88, 32, 24)
 		styleBtn.TextColor3 = Color3.fromRGB(255, 175, 95)
-	elseif Config.DrivingStyle == "HIGH_SPEED_SMOOTH" then
-		styleBtn.BackgroundColor3 = Color3.fromRGB(30, 82, 96)
-		styleBtn.TextColor3 = Color3.fromRGB(120, 235, 255)
 	elseif Config.DrivingStyle == "FSD" then
 		styleBtn.BackgroundColor3 = Color3.fromRGB(28, 56, 86)
 		styleBtn.TextColor3 = Color3.fromRGB(130, 225, 255)
@@ -1364,8 +1340,6 @@ end)
 
 styleBtn.MouseButton1Click:Connect(function()
 	if Config.DrivingStyle == "NO_HESI" then
-		Config.DrivingStyle = "HIGH_SPEED_SMOOTH"
-	elseif Config.DrivingStyle == "HIGH_SPEED_SMOOTH" then
 		Config.DrivingStyle = "FSD"
 	elseif Config.DrivingStyle == "FSD" then
 		Config.DrivingStyle = "CHILL"
@@ -3173,29 +3147,30 @@ local function isCutPathSafe(
 	passMargin: number,
 	ignoreModel: Model?
 ): (boolean, number)
-	local cutDist = math.clamp(egoSpeed * 0.42, 30, 88)
-	local horizon = math.clamp(egoSpeed * 1.15, 125, 225)
+	local cutDist = math.clamp(egoSpeed * 0.52, 42, 145)
+	local horizon = math.clamp(egoSpeed * 1.75, 180, 360)
 	local egoFrac = getCurrentEgoFrac()
 	local minClearDist = horizon
 
 	for _, tr in ipairs(activeTargets) do
-		if tr.model ~= ignoreModel and not tr.isOncoming and not isNpcClearedByWall(tr, egoL) and tr.dLong < horizon then
+		if tr.model ~= ignoreModel and not isNpcClearedByWall(tr, egoL) and tr.dLong < horizon then
 			local sCheck = math.max(0, tr.dLong)
 			local u = math.clamp(sCheck / cutDist, 0, 1)
 			local egoFracAtS = egoFrac + (candFrac - egoFrac) * quintic(u)
 			local egoXAtS = sampleLaneX(egoFracAtS, sCheck, egoW)
 
 			local vRel = math.max(15, egoSpeed - tr.vLong)
-			local tReach = math.clamp(sCheck / vRel, 0, 1.35)
+			local tReach = math.clamp(sCheck / vRel, 0, 2.25)
 			local police = isPoliceTracked(tr)
 			-- NPC biasa cenderung lurus; polisi aktif menyilang untuk memotong jalur.
 			-- Prediksi lateral polisi memakai horizon lebih panjang.
-			local lateralPrediction = police and 0.92 or 0.50
+			local lateralPrediction = police and 1.15 or 0.70
 			local predNpcLat = tr.dLat + tr.vLat * (tReach * lateralPrediction)
 
 			local extraP = tr.isPlayer and 1.2 or 0
 			local policeMargin = police and 2.8 or 0
-			local halfW = (egoW * 0.5) + (tr.width * 0.5) + (passMargin * 0.48) + extraP + policeMargin
+			local oncomingMargin = tr.isOncoming and 5.0 or 0
+			local halfW = (egoW * 0.5) + (tr.width * 0.5) + (passMargin * 0.48) + extraP + policeMargin + oncomingMargin
 
 			if tr.dLong > -(egoL * 0.85) and tr.dLong < (egoL * 0.90) then
 				local targetXNow = sampleLaneX(candFrac, 18, egoW)
@@ -3215,7 +3190,7 @@ local function isCutPathSafe(
 		end
 	end
 
-	return (minClearDist >= 30), minClearDist
+	return (minClearDist >= math.max(38, egoSpeed * 0.20)), minClearDist
 end
 
 local function measureDownstreamClearance(
@@ -3228,7 +3203,7 @@ local function measureDownstreamClearance(
 ): number
 	local clear = horizonEnd - startDist
 	for _, tr in ipairs(activeTargets) do
-		if tr.model ~= ignoreModel and not tr.isOncoming and tr.dLong > (startDist - 8) and tr.dLong < horizonEnd then
+		if tr.model ~= ignoreModel and tr.dLong > (startDist - 8) and tr.dLong < horizonEnd then
 			local police = isPoliceTracked(tr)
 			local tPredict = math.clamp((tr.dLong - startDist) / 95, 0, 1.25)
 			local predictedLat = tr.dLat + tr.vLat * tPredict * (police and 0.95 or 0.45)
@@ -3313,9 +3288,9 @@ local function planSideBySideFarm(
 	local bestScore = math.huge
 	for _, tr in ipairs(activeTargets) do
 		if tr.model.Parent and not tr.isPlayer and not tr.isOncoming and not isPoliceTracked(tr)
-			and tr.dLong > 8 and tr.dLong < 105 and math.abs(tr.vLong) > 8 then
+			and tr.dLong > 8 and tr.dLong < 180 and math.abs(tr.vLong) > 8 then
 			local speedDiff = math.abs(egoForwardSpeed - tr.vLong)
-			local score = tr.dLong + speedDiff * 0.65 + math.abs(tr.dLat) * 0.12
+			local score = tr.dLong + speedDiff * 0.42 + math.abs(tr.dLat) * 0.10
 			if score < bestScore then
 				bestScore = score
 				best = tr
@@ -3388,14 +3363,14 @@ local function planSideBySideFarm(
 
 	local desiredX = (side == -1) and leftX or rightX
 	desiredX = math.clamp(desiredX, roadL + roadPad, roadR - roadPad)
-	local targetDist = math.clamp(npc.dLong, 18, 72)
+	local targetDist = math.clamp(npc.dLong, 24, 92)
 	local candidateFrac = worldXToFrac(desiredX, targetDist, egoW)
-	local pathSafe = isCutPathSafe(candidateFrac, egoForwardSpeed, egoW, egoL, 2.6, npc.model)
+	local pathSafe = isCutPathSafe(candidateFrac, egoForwardSpeed, egoW, egoL, 3.0, npc.model)
 	if not pathSafe then
 		speedTargetOverride = math.max(35, math.min(egoForwardSpeed, npc.vLong))
 		primaryIsCutting = false
 		primaryIsBlocked = true
-		return getCurrentEgoFrac(), -0.45, "SIDE FARM: JALUR BELUM AMAN"
+		return getCurrentEgoFrac(), -0.35, "SIDE FARM: JALUR BELUM AMAN"
 	end
 	primaryTargetFrac = candidateFrac
 	committedTargetFrac = primaryTargetFrac
@@ -3404,15 +3379,22 @@ local function planSideBySideFarm(
 	primaryIsBlocked = false
 	primaryBlockerDist = math.max(0, npc.dLong)
 
-	-- Samakan kecepatan agar durasi berada di samping NPC lebih lama.
-	local matchedSpeed = math.clamp(npc.vLong, 35, getConfiguredTargetSpeed())
+	-- Fase pendekatan lebih agresif; saat sudah sejajar, samakan laju agar farm tetap stabil.
+	local configuredMax = getConfiguredTargetSpeed()
+	local targetSpeed = math.clamp(npc.vLong, 35, configuredMax)
+	local longitudinalGap = math.abs(npc.dLong)
+	local approachPhase = longitudinalGap > 34
+	local matchedSpeed = approachPhase
+		and math.min(configuredMax, math.max(targetSpeed + 16, egoForwardSpeed + 28))
+		or targetSpeed
 	speedTargetOverride = matchedSpeed
 	local speedError = matchedSpeed - egoForwardSpeed
-	local throttle = math.clamp(speedError / 24, -0.55, 0.75)
-	if math.abs(speedError) < 2.5 then throttle = 0 end
+	local throttle = math.clamp(speedError / (approachPhase and 34 or 20), -0.65, 1.0)
+	if math.abs(speedError) < 1.8 then throttle = 0 end
 
 	local sideName = (side == -1) and "KIRI" or "KANAN"
-	return primaryTargetFrac, throttle, string.format("SIDE FARM: MEPET %s | GAP %.1fst", sideName, safeGap)
+	local phaseLabel = approachPhase and "APPROACH BOOST" or "SIDE HOLD"
+	return primaryTargetFrac, throttle, string.format("SIDE FARM: %s %s | GAP %.1fst", phaseLabel, sideName, safeGap)
 end
 
 local function planNoHesiLidarCutUp(
@@ -3434,7 +3416,7 @@ local function planNoHesiLidarCutUp(
 
 	-- 1. Kepadatan Tol di 3 Lajur Utama
 	local carsSameWay = 0
-	local sZone = math.clamp(evalSpeed * 1.7, 90, 220)
+	local sZone = math.clamp(evalSpeed * 2.0, 120, 340)
 	local lMid, rMid = sampleCarriagewayAt(45)
 	local roadW = math.clamp(rMid - lMid, 20, Config.MaxCarriagewayWidth)
 	for _, tr in ipairs(activeTargets) do
@@ -3823,11 +3805,10 @@ local function executeNoHesiActuation(
 		1
 	)
 
-	local smoothMode = Config.DrivingStyle == "HIGH_SPEED_SMOOTH"
-	-- Perencanaan jalur identik dengan NO_HESI; mode smooth hanya menambah stabilisasi aktuator.
-	local baseLook = math.clamp(egoForwardSpeed * preset.LookaheadScale + 18, 22, 64)
+	-- NO-HESI melihat lebih jauh saat laju naik agar perpindahan jalur tidak mendadak.
+	local baseLook = math.clamp(egoForwardSpeed * preset.LookaheadScale + 28, 36, 170)
 	local lookDist = primaryIsCutting
-			and math.clamp(math.min(math.max(18, primaryBlockerDist * 0.78), egoForwardSpeed * preset.CutLookaheadScale + 14), 16, 38)
+			and math.clamp(math.min(math.max(28, primaryBlockerDist * 0.82), egoForwardSpeed * preset.CutLookaheadScale + 24), 28, 112)
 		or baseLook
 
 	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
@@ -3843,29 +3824,12 @@ local function executeNoHesiActuation(
 		rawAngle = 0
 	end
 
-	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate
+	local speedSteerScale = math.clamp(300 / math.max(300, egoForwardSpeed), 0.48, 1)
+	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * speedSteerScale
 	local clampedAngle = math.clamp(rawAngle, -maxAngle, maxAngle)
 
-	if smoothMode then
-		-- Damped steering (ζ = 1): mengikuti target tanpa overshoot/zig-zag.
-		-- Respons berkurang bertahap saat kecepatan meningkat.
-		local omega = math.clamp(9.0 - math.max(0, egoForwardSpeed - 180) / 180, 5.5, 9.0)
-		local safeDt = math.clamp(dt, 1 / 240, 1 / 20)
-		local angleError = clampedAngle - smoothedSteerAngle
-		local angularAccel = omega * omega * angleError - 2 * omega * smoothedSteerRate
-		smoothedSteerRate += angularAccel * safeDt
-		local previousAngle = smoothedSteerAngle
-		smoothedSteerAngle += smoothedSteerRate * safeDt
-
-		-- Hentikan overshoot ketika sudut target terlewati.
-		if (clampedAngle - previousAngle) * (clampedAngle - smoothedSteerAngle) <= 0 then
-			smoothedSteerAngle = clampedAngle
-			smoothedSteerRate = 0
-		end
-	else
-		local maxAngleStep = preset.SteerSlewRate * dt
-		smoothedSteerAngle += math.clamp(clampedAngle - smoothedSteerAngle, -maxAngleStep, maxAngleStep)
-	end
+	local maxAngleStep = preset.SteerSlewRate * speedSteerScale * dt
+	smoothedSteerAngle += math.clamp(clampedAngle - smoothedSteerAngle, -maxAngleStep, maxAngleStep)
 
 	local desiredFlatFwd = rotateVecY(seatFwd, smoothedSteerAngle).Unit
 
@@ -3882,24 +3846,9 @@ local function executeNoHesiActuation(
 	local desiredRootRot = desiredSeatRot * seatToRootRot
 
 	local align = ensureActuator(root, preset.AlignResp)
-	align.MaxTorque = math.max(1.6e7, root.AssemblyMass * 32000)
+	align.MaxTorque = math.max(1.8e7, root.AssemblyMass * 34000)
 	local kinematicCap = (math.max(0, egoForwardSpeed) / 12) * 0.65
-	local yawCap = preset.MaxYawRate
-
-	if smoothMode then
-		-- Batasi percepatan lateral saat laju tinggi agar yaw tidak terlalu agresif.
-		local speedForYaw = math.max(1, egoForwardSpeed)
-		local lateralAccelLimit = 420
-		yawCap = math.min(yawCap, lateralAccelLimit / speedForYaw)
-
-		-- Kompensasi jika titik massa aktual memang bergeser ke depan.
-		-- Ini tidak memindahkan CoM; hanya mengurangi respons yaw secara proporsional.
-		local comLocal = root.CFrame:VectorToObjectSpace(root.AssemblyCenterOfMass - root.Position)
-		local frontOffset = math.max(0, -comLocal.Z)
-		local frontBias = math.clamp(frontOffset / math.max(cachedEgoL, 1), 0, 0.35)
-		yawCap /= (1 + frontBias * 0.8)
-	end
-
+	local yawCap = preset.MaxYawRate * math.clamp(320 / math.max(320, egoForwardSpeed), 0.58, 1)
 	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
 	align.CFrame = desiredRootRot
 
@@ -3916,30 +3865,13 @@ local function executeNoHesiActuation(
 	end
 
 	local assistWeight = primaryIsCutting and preset.LatVelocityAssist or (preset.LatVelocityAssist * 0.55)
+	assistWeight *= math.clamp(340 / math.max(340, egoForwardSpeed), 0.72, 1)
 	local moveDir = (seatFwd * (1 - assistWeight * 0.45) + desiredFlatFwd * assistWeight)
 	if moveDir.Magnitude > 0.001 then
 		moveDir = moveDir.Unit
 	else
 		moveDir = desiredFlatFwd
 	end
-
-	if smoothMode then
-		-- Hindari perubahan arah velocity yang terlalu mendadak pada kecepatan tinggi.
-		local currentHoriz = Vector3.new(curVel.X, 0, curVel.Z)
-		if currentHoriz.Magnitude > 1 then
-			local currentDir = currentHoriz.Unit
-			local directionDelta = angleBetweenXZ(currentDir, moveDir)
-			local maxVelocityTurn = math.max(0.08, yawCap) * math.clamp(dt, 1 / 240, 1 / 20)
-			local limitedDelta = math.clamp(directionDelta, -maxVelocityTurn, maxVelocityTurn)
-			moveDir = rotateVecY(currentDir, limitedDelta)
-			if moveDir.Magnitude > 0.001 then
-				moveDir = moveDir.Unit
-			else
-				moveDir = desiredFlatFwd
-			end
-		end
-	end
-
 	local finalHoriz = moveDir * nextSpeed
 
 	if math.abs(curVertY) < 22 then
