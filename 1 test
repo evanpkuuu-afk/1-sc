@@ -120,23 +120,23 @@ local StylePresets = {
 	},
 	NO_HESI = {
 		-- Margin lebih besar dan horizon lebih panjang agar keputusan menyalip dibuat lebih awal.
-		PassMargin = 2.8,
-		PlayerExtraMargin = 2.2,
-		ActionZoneTime = 2.05,
-		ActionZoneMin = 110,
-		ActionZoneMax = 360,
-		LookaheadScale = 0.44,
-		CutLookaheadScale = 0.30,
-		CruiseMaxAngle = 0.30,
-		CutMaxAngle = 0.46,
-		SteerSlewRate = 5.4,
-		AlignResp = 25,
-		MaxYawRate = 3.8,
-		LatVelocityAssist = 0.82,
-		BrakeTTC = 1.00,
-		AccelRate = 230,
+		PassMargin = 2.45,
+		PlayerExtraMargin = 2.0,
+		ActionZoneTime = 2.25,
+		ActionZoneMin = 125,
+		ActionZoneMax = 420,
+		LookaheadScale = 0.40,
+		CutLookaheadScale = 0.38,
+		CruiseMaxAngle = 0.34,
+		CutMaxAngle = 0.56,
+		SteerSlewRate = 7.2,
+		AlignResp = 30,
+		MaxYawRate = 4.6,
+		LatVelocityAssist = 0.88,
+		BrakeTTC = 1.10,
+		AccelRate = 260,
 		NoHesiFullGas = true,
-		CommitBonus = 82,
+		CommitBonus = 92,
 	},
 }
 
@@ -3147,8 +3147,8 @@ local function isCutPathSafe(
 	passMargin: number,
 	ignoreModel: Model?
 ): (boolean, number)
-	local cutDist = math.clamp(egoSpeed * 0.52, 42, 145)
-	local horizon = math.clamp(egoSpeed * 1.75, 180, 360)
+	local cutDist = math.clamp(egoSpeed * 0.62, 48, 180)
+	local horizon = math.clamp(egoSpeed * 2.05, 220, 430)
 	local egoFrac = getCurrentEgoFrac()
 	local minClearDist = horizon
 
@@ -3160,11 +3160,11 @@ local function isCutPathSafe(
 			local egoXAtS = sampleLaneX(egoFracAtS, sCheck, egoW)
 
 			local vRel = math.max(15, egoSpeed - tr.vLong)
-			local tReach = math.clamp(sCheck / vRel, 0, 2.25)
+			local tReach = math.clamp(sCheck / vRel, 0, 2.65)
 			local police = isPoliceTracked(tr)
 			-- NPC biasa cenderung lurus; polisi aktif menyilang untuk memotong jalur.
 			-- Prediksi lateral polisi memakai horizon lebih panjang.
-			local lateralPrediction = police and 1.15 or 0.70
+			local lateralPrediction = police and 1.30 or 0.82
 			local predNpcLat = tr.dLat + tr.vLat * (tReach * lateralPrediction)
 
 			local extraP = tr.isPlayer and 1.2 or 0
@@ -3288,9 +3288,9 @@ local function planSideBySideFarm(
 	local bestScore = math.huge
 	for _, tr in ipairs(activeTargets) do
 		if tr.model.Parent and not tr.isPlayer and not tr.isOncoming and not isPoliceTracked(tr)
-			and tr.dLong > 8 and tr.dLong < 180 and math.abs(tr.vLong) > 8 then
+			and tr.dLong > -28 and tr.dLong < 180 and math.abs(tr.vLong) > 8 then
 			local speedDiff = math.abs(egoForwardSpeed - tr.vLong)
-			local score = tr.dLong + speedDiff * 0.42 + math.abs(tr.dLat) * 0.10
+			local score = math.abs(tr.dLong) + speedDiff * 0.18 + math.abs(tr.dLat) * 0.08
 			if score < bestScore then
 				bestScore = score
 				best = tr
@@ -3306,7 +3306,7 @@ local function planSideBySideFarm(
 		primaryIsBlocked = false
 		primaryTargetFrac = getCurrentEgoFrac()
 		nextAdvisorFrac = primaryTargetFrac
-		return primaryTargetFrac, 0.35, "SIDE FARM: CARI NPC"
+		return primaryTargetFrac, 1.0, "SIDE FARM: CARI NPC / GAS POLL"
 	end
 
 	local npc = best
@@ -3356,7 +3356,7 @@ local function planSideBySideFarm(
 			primaryIsCutting = false
 			primaryIsBlocked = true
 			primaryTargetFrac = getCurrentEgoFrac()
-			return primaryTargetFrac, -0.35, "SIDE FARM: SISI PENUH / TUNGGU"
+			return primaryTargetFrac, 1.0, "SIDE FARM: SISI PENUH / GAS POLL"
 		end
 	end
 	sideFarmSide = side
@@ -3367,10 +3367,10 @@ local function planSideBySideFarm(
 	local candidateFrac = worldXToFrac(desiredX, targetDist, egoW)
 	local pathSafe = isCutPathSafe(candidateFrac, egoForwardSpeed, egoW, egoL, 3.0, npc.model)
 	if not pathSafe then
-		speedTargetOverride = math.max(35, math.min(egoForwardSpeed, npc.vLong))
+		speedTargetOverride = getConfiguredTargetSpeed()
 		primaryIsCutting = false
 		primaryIsBlocked = true
-		return getCurrentEgoFrac(), -0.35, "SIDE FARM: JALUR BELUM AMAN"
+		return getCurrentEgoFrac(), 1.0, "SIDE FARM: JALUR BELUM AMAN / GAS POLL"
 	end
 	primaryTargetFrac = candidateFrac
 	committedTargetFrac = primaryTargetFrac
@@ -3379,21 +3379,17 @@ local function planSideBySideFarm(
 	primaryIsBlocked = false
 	primaryBlockerDist = math.max(0, npc.dLong)
 
-	-- Fase pendekatan lebih agresif; saat sudah sejajar, samakan laju agar farm tetap stabil.
+	-- Farm tetap full-throttle saat mendekat maupun sejajar.
+	-- Jangan samakan speed dengan NPC: itu membuat throttle nol dan mobil melambat.
+	-- Target kecepatan memakai batas konfigurasi agar akselerasi tetap halus tanpa pulse gas/rem.
 	local configuredMax = getConfiguredTargetSpeed()
-	local targetSpeed = math.clamp(npc.vLong, 35, configuredMax)
 	local longitudinalGap = math.abs(npc.dLong)
 	local approachPhase = longitudinalGap > 34
-	local matchedSpeed = approachPhase
-		and math.min(configuredMax, math.max(targetSpeed + 16, egoForwardSpeed + 28))
-		or targetSpeed
-	speedTargetOverride = matchedSpeed
-	local speedError = matchedSpeed - egoForwardSpeed
-	local throttle = math.clamp(speedError / (approachPhase and 34 or 20), -0.65, 1.0)
-	if math.abs(speedError) < 1.8 then throttle = 0 end
+	speedTargetOverride = configuredMax
+	local throttle = 1.0
 
 	local sideName = (side == -1) and "KIRI" or "KANAN"
-	local phaseLabel = approachPhase and "APPROACH BOOST" or "SIDE HOLD"
+	local phaseLabel = approachPhase and "APPROACH FULL GAS" or "SIDE-BY-SIDE FULL GAS"
 	return primaryTargetFrac, throttle, string.format("SIDE FARM: %s %s | GAP %.1fst", phaseLabel, sideName, safeGap)
 end
 
@@ -3416,7 +3412,7 @@ local function planNoHesiLidarCutUp(
 
 	-- 1. Kepadatan Tol di 3 Lajur Utama
 	local carsSameWay = 0
-	local sZone = math.clamp(evalSpeed * 2.0, 120, 340)
+	local sZone = math.clamp(evalSpeed * 2.25, 140, 420)
 	local lMid, rMid = sampleCarriagewayAt(45)
 	local roadW = math.clamp(rMid - lMid, 20, Config.MaxCarriagewayWidth)
 	for _, tr in ipairs(activeTargets) do
@@ -3808,7 +3804,7 @@ local function executeNoHesiActuation(
 	-- NO-HESI melihat lebih jauh saat laju naik agar perpindahan jalur tidak mendadak.
 	local baseLook = math.clamp(egoForwardSpeed * preset.LookaheadScale + 28, 36, 170)
 	local lookDist = primaryIsCutting
-			and math.clamp(math.min(math.max(28, primaryBlockerDist * 0.82), egoForwardSpeed * preset.CutLookaheadScale + 24), 28, 112)
+			and math.clamp(math.min(math.max(34, primaryBlockerDist * 0.90), egoForwardSpeed * preset.CutLookaheadScale + 30), 34, 145)
 		or baseLook
 
 	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
@@ -3824,7 +3820,7 @@ local function executeNoHesiActuation(
 		rawAngle = 0
 	end
 
-	local speedSteerScale = math.clamp(300 / math.max(300, egoForwardSpeed), 0.48, 1)
+	local speedSteerScale = math.clamp(390 / math.max(390, egoForwardSpeed), 0.72, 1)
 	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * speedSteerScale
 	local clampedAngle = math.clamp(rawAngle, -maxAngle, maxAngle)
 
@@ -3848,7 +3844,7 @@ local function executeNoHesiActuation(
 	local align = ensureActuator(root, preset.AlignResp)
 	align.MaxTorque = math.max(1.8e7, root.AssemblyMass * 34000)
 	local kinematicCap = (math.max(0, egoForwardSpeed) / 12) * 0.65
-	local yawCap = preset.MaxYawRate * math.clamp(320 / math.max(320, egoForwardSpeed), 0.58, 1)
+	local yawCap = preset.MaxYawRate * math.clamp(390 / math.max(390, egoForwardSpeed), 0.76, 1)
 	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
 	align.CFrame = desiredRootRot
 
