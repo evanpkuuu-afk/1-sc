@@ -81,6 +81,8 @@ local Config = {
 
 -- State v15.7: anti-telat baca NPC + recovery tabrakan
 local Flash = {
+	crashRecovery = false, -- gaspol otomatis setelah nabrak: MATI
+	laneTime = 0.35, -- perkiraan detik untuk pindah lajur
 	lastSpeed = 0, recoverUntil = 0, recoverSide = 1, recoverSpeed = 0,
 	stuckTime = 0, brakeFloor = 40,
 }
@@ -133,7 +135,7 @@ local StylePresets = {
 		ActionZoneMax = 1000,
 		-- Respons cepat untuk NO_HESI: horizon lebih pendek agar target belok segera terbaca.
 		LookaheadScale = 0.17,
-		CutLookaheadScale = 0.14,
+		CutLookaheadScale = 0.11,
 		CruiseMaxAngle = 0.70,
 		CutMaxAngle = 0.95,
 		SteerSlewRate = 90.0,
@@ -3868,7 +3870,7 @@ local function executeNoHesiActuation(
 	Flash.stuckTime = (throttleCmd >= 0 and (egoForwardSpeed < 15 or glued)) and (Flash.stuckTime + dt) or 0
 	local crashed = throttleCmd > 0 and Flash.lastSpeed > 60
 		and egoForwardSpeed < Flash.lastSpeed * 0.7 and (Flash.lastSpeed - egoForwardSpeed) > 35
-	if now >= Flash.recoverUntil and (crashed or Flash.stuckTime > 0.35) then
+	if Flash.crashRecovery and now >= Flash.recoverUntil and (crashed or Flash.stuckTime > 0.35) then
 		Flash.recoverUntil = now + 0.7
 		Flash.stuckTime = 0
 		Flash.recoverSpeed = Config.UnlimitedSpeed and math.max(Flash.lastSpeed, 200) or Config.TargetSpeed
@@ -3953,6 +3955,7 @@ local function executeNoHesiActuation(
 	local kinematicCap = math.max(12, (math.max(0, egoForwardSpeed) / 12) * 0.90)
 	local yawCap = preset.MaxYawRate * math.clamp(620 / math.max(620, egoForwardSpeed), 0.86, 1) * (1 + math.clamp(curveStrength * 1.45, 0, 0.55))
 	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
+	align.RigidityEnabled = preset.LatVelocityAssist >= 1 -- NO_HESI: bodi langsung ikut setir
 	align.CFrame = desiredRootRot
 
 	local activeSpeedTarget = speedTargetOverride or getConfiguredTargetSpeed()
@@ -4382,73 +4385,77 @@ local function evaluatePredictiveCutup(
 ): (number, boolean, number, string)
     local speed = math.max(egoSpeed, 1)
     local egoFrac = getCurrentEgoFrac()
-    local horizon = math.clamp(speed * 2.45, 220, 1000)
-    local cutDist = math.clamp(speed * 0.72, 65, 260)
-    local samples = 26
-    local halfLongBase = egoL * 0.5
-    local bestFrac = preferredFrac
-    local bestScore = -math.huge
-    local bestSafe = false
-    local bestThreatGap = math.huge
+    local HORIZON = 2.6 -- detik ke depan
 
-    local function pathIsSafe(candidateFrac: number): (boolean, number)
-        local minClearance = math.huge
-        for i = 0, samples do
-            local sDist = horizon * (i / samples)
-            local t = sDist / speed
-            local u = math.clamp(sDist / cutDist, 0, 1)
-            local blend = u * u * u * (u * (u * 6 - 15) + 10)
-            local pathFrac = egoFrac + (candidateFrac - egoFrac) * blend
-            local egoLat = sampleLaneX(pathFrac, sDist, egoW)
+    local function curveAt(x: number): (number, number)
+        local c = math.clamp(x, 0, 400)
+        return roadA1 * c + roadA2 * c * c, roadA1 + 2 * roadA2 * c
+    end
 
-            for _, tr in ipairs(activeTargets) do
-                if tr.model and tr.model.Parent then
-                    -- Prediksi NPC terhadap gerak ego; berlaku juga untuk mobil dari belakang.
-                    local npcLong = tr.dLong + (tr.vLong - speed) * t
-                    local npcLat = tr.dLat + tr.vLat * t
-                    local longClear = math.abs(npcLong) - (halfLongBase + tr.length * 0.5 + 5.0)
-                    local latClear = math.abs(npcLat - egoLat) - (egoW * 0.5 + tr.width * 0.5 + 2.8)
-                    if longClear < 0 and latClear < 0 then
-                        return false, math.min(minClearance, math.max(0, tr.dLong))
-                    end
-                    if longClear < 24 then
-                        minClearance = math.min(minClearance, math.max(0, latClear))
+    -- Time-To-Collision (detik) kalau mengambil lajur "frac"
+    local function laneTTC(frac: number): number
+        local first = HORIZON
+        for _, tr in ipairs(activeTargets) do
+            if tr.model.Parent then
+                -- Gerak relatif memanjang: |dLong + rv*t| < halfLong
+                local rv = tr.vLong - speed
+                local halfLong = (egoL + tr.length) * 0.5 + 3.0
+                local t1, t2 = 0, HORIZON
+                if math.abs(rv) > 0.5 then
+                    local ta = (-halfLong - tr.dLong) / rv
+                    local tb = (halfLong - tr.dLong) / rv
+                    t1, t2 = math.max(0, math.min(ta, tb)), math.min(HORIZON, math.max(ta, tb))
+                elseif math.abs(tr.dLong) >= halfLong then
+                    t2 = -1
+                end
+
+                if t2 >= t1 and t1 < first then
+                    -- Posisi NPC relatif terhadap lengkungan jalan + kecepatan pindah lajurnya
+                    local shift, slope = curveAt(tr.dLong)
+                    local offset = tr.dLat - shift
+                    local slide = math.clamp(tr.vLat - tr.vLong * slope, -30, 30)
+                    local halfWide = (egoW + tr.width) * 0.5 + 1.2
+
+                    for i = 0, 8 do
+                        local t = t1 + (t2 - t1) * i / 8
+                        local travel = speed * t
+                        local pathFrac = egoFrac + (frac - egoFrac) * quintic(t / Flash.laneTime)
+                        local egoOffset = sampleLaneX(pathFrac, travel, egoW) - curveAt(travel)
+                        if math.abs(offset + slide * math.min(t, 1.2) - egoOffset) < halfWide then
+                            first = math.min(first, t)
+                            break
+                        end
                     end
                 end
             end
         end
-        return true, minClearance
+        return first
     end
 
-    -- Bila koridor pilihan planner masih aman, jangan membuat gerakan tambahan.
-    local preferredSafe = pathIsSafe(preferredFrac)
-    if preferredSafe then
+    local preferredTTC = laneTTC(preferredFrac)
+    if preferredTTC >= HORIZON then
         return preferredFrac, false, math.huge, "PLANNER PATH CLEAR"
     end
 
-    for _, candidateFrac in ipairs(Config.LaneFractions) do
-        local safeByTracker, trackerRunway = isCutPathSafe(
-            candidateFrac, speed, egoW, egoL, StylePresets[Config.DrivingStyle].PassMargin, nil
-        )
-        local safeByPrediction, predictedRunway = pathIsSafe(candidateFrac)
-        if safeByTracker and safeByPrediction then
-            local runway = math.min(trackerRunway, predictedRunway)
-            local lateralMove = math.abs(candidateFrac - egoFrac)
-            -- Utamakan ruang bebas yang panjang, tetapi hindari perpindahan berlebihan.
-            local score = (runway == math.huge and horizon or runway)
-                - lateralMove * 46
-                - math.abs(candidateFrac - preferredFrac) * 18
-            if score > bestScore then
-                bestScore = score
-                bestFrac = candidateFrac
-                bestSafe = true
-                bestThreatGap = runway
-            end
+    -- Lajur planner berisiko: cek semua lajur + celah di antaranya
+    local bestFrac, bestTTC, bestScore = preferredFrac, preferredTTC, -math.huge
+    for i = 0, 20 do
+        local frac = i / 20
+        local ttc = laneTTC(frac)
+        local score = ttc * 100 - math.abs(frac - egoFrac) * 30
+        if math.abs(frac - committedTargetFrac) < 0.08 then
+            score += 12 -- tahan pilihan sebelumnya biar tidak goyang
+        end
+        if score > bestScore then
+            bestFrac, bestTTC, bestScore = frac, ttc, score
         end
     end
 
-    if bestSafe then
-        return bestFrac, true, bestThreatGap, "PREDICTIVE CUT-UP"
+    if bestTTC >= HORIZON or bestTTC > 1.4 then
+        return bestFrac, true, bestTTC * speed, "PREDICTIVE CUT-UP"
+    end
+    if bestTTC > preferredTTC + 0.2 then
+        return bestFrac, false, bestTTC * speed, "DODGE"
     end
     return preferredFrac, false, 0, "NO SAFE CORRIDOR"
 end
@@ -4551,6 +4558,13 @@ RunService.Heartbeat:Connect(function(dt: number)
             speedTargetOverride = getConfiguredTargetSpeed()
             throttleCmd = 1.0
             decision = string.format("DENSE CUT-UP FULL GAS | CLEAR %.0fst", cutGap)
+        elseif cutReason == "DODGE" then
+            targetFrac = cutFrac
+            primaryTargetFrac = cutFrac
+            committedTargetFrac = cutFrac
+            primaryIsCutting = true
+            primaryBlockerDist = math.clamp(cutGap, 40, 1000)
+            decision = "HINDARI: CARI RUANG TERPANJANG"
         elseif cutReason == "NO SAFE CORRIDOR" then
             decision = "TRAFFIC PACKED | NO SAFE CUT"
         end
