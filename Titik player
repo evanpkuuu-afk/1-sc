@@ -1,0 +1,97 @@
+-- ==========================================================================
+-- TAMBAHAN: REKAM TITIK POSISI
+-- Tempel SELURUH blok ini di paling bawah script recorder.
+-- ==========================================================================
+task.spawn(function()
+	local INTERVAL = 0.5   -- detik antar titik
+	local MIN_MOVE = 3     -- hanya dicatat kalau sudah bergerak sejauh ini (stud)
+	local RAY_LENGTH = 600 -- jarak cek penghalang di depan
+
+	local points = {}
+	local lastPos, timer = nil, 0
+
+	local function getBase()
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local seat = hum and hum.SeatPart
+		return seat or (char and char:FindFirstChild("HumanoidRootPart")), seat, char
+	end
+
+	-- Benda padat pertama yang ada lurus di depan
+	local function lookAhead(part, seat, char)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.RespectCanCollide = true
+		local skip = { char }
+		local car = seat and seat:FindFirstAncestorOfClass("Model")
+		if car then table.insert(skip, car) end
+		params.FilterDescendantsInstances = skip
+
+		local hit = workspace:Raycast(part.Position + Vector3.new(0, 1, 0), part.CFrame.LookVector * RAY_LENGTH, params)
+		if not hit then return "kosong" end
+		return string.format("%.0f stud: %s", hit.Distance, hit.Instance:GetFullName())
+	end
+
+	local function addPoint(tag)
+		local part, seat, char = getBase()
+		if not part then return end
+		local p = part.Position
+		local look = part.CFrame.LookVector
+		local line = string.format("X=%.1f Y=%.1f Z=%.1f | speed=%.0f | arah=(%.2f, %.2f) | depan=%s",
+			p.X, p.Y, p.Z, part.AssemblyLinearVelocity.Magnitude, look.X, look.Z, lookAhead(part, seat, char))
+		table.insert(points, string.format("[+%.2fs] [%s] %s", State.TotalRecordedTime, tag, line))
+		recordEvent(tag, LocalPlayer.Name, line)
+		lastPos = p
+	end
+
+	RunService.Heartbeat:Connect(function(dt)
+		if not State.Recording then return end
+		timer = timer + dt
+		if timer < INTERVAL then return end
+		timer = 0
+		local part = getBase()
+		if part and (not lastPos or (part.Position - lastPos).Magnitude >= MIN_MOVE) then
+			addPoint("POS")
+		end
+	end)
+
+	-- Dua tombol di sebelah tombol MENU
+	local function button(text, x, width, color)
+		local b = makeBtn(ScreenGui, text, color, width, 34)
+		b.Position = UDim2.new(0, x, 0, 14)
+		return b
+	end
+
+	local markBtn = button("📍 TANDAI", 138, 96, Color3.fromRGB(190, 90, 40))
+	local pathBtn = button("🗺 COPY JALUR", 240, 118, Color3.fromRGB(40, 120, 150))
+
+	markBtn.MouseButton1Click:Connect(function()
+		if not State.Recording then
+			markBtn.Text = "PLAY DULU"
+		else
+			addPoint("TANDA")
+			markBtn.Text = "✔ DITANDAI"
+		end
+		task.wait(0.8)
+		markBtn.Text = "📍 TANDAI"
+	end)
+
+	pathBtn.MouseButton1Click:Connect(function()
+		local report = "=== JALUR POSISI (" .. #points .. " titik) ===\n" .. table.concat(points, "\n")
+		local copyFn = setclipboard or toclipboard
+		if copyFn then
+			copyFn(report)
+			pathBtn.Text = "✔ COPIED!"
+		else
+			print(report)
+			pathBtn.Text = "✔ CEK F9"
+		end
+		task.wait(1.2)
+		pathBtn.Text = "🗺 COPY JALUR"
+	end)
+
+	ClearBtn.MouseButton1Click:Connect(function()
+		table.clear(points)
+		lastPos = nil
+	end)
+end)
