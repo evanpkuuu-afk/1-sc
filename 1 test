@@ -73,7 +73,7 @@ local Config = {
 
 	DefaultCarW = 7.0,
 	DefaultCarL = 16.0,
-	RearWallClearMargin = 8.0, -- Kembali ke lajur hanya setelah bagian belakang mobil player melewati depan NPC + 8 st.
+	RearWallClearMargin = 2.4,
 	WallPreviewMaxDist = 260,
 	MinSteerSpeed = 8,
 	FullSteerSpeed = 24,
@@ -125,13 +125,14 @@ local StylePresets = {
 		ActionZoneTime = 3.25,
 		ActionZoneMin = 180,
 		ActionZoneMax = 1000,
-		LookaheadScale = 0.40,
-		CutLookaheadScale = 0.52,
-		CruiseMaxAngle = 0.34,
-		CutMaxAngle = 0.56,
-		SteerSlewRate = 7.2,
-		AlignResp = 30,
-		MaxYawRate = 4.6,
+		-- Respons cepat untuk NO_HESI: horizon lebih pendek agar target belok segera terbaca.
+		LookaheadScale = 0.33,
+		CutLookaheadScale = 0.30,
+		CruiseMaxAngle = 0.46,
+		CutMaxAngle = 0.66,
+		SteerSlewRate = 13.5,
+		AlignResp = 46,
+		MaxYawRate = 8.2,
 		LatVelocityAssist = 0.88,
 		BrakeTTC = 1.10,
 		AccelRate = 260,
@@ -3840,12 +3841,12 @@ local function executeNoHesiActuation(
 	)
 
 	-- NO-HESI melihat lebih jauh saat laju naik agar perpindahan jalur tidak mendadak.
-    local curveStrength = math.clamp(math.abs(roadA1) + math.abs(2 * roadA2 * math.max(40, egoForwardSpeed * 0.55)), 0, 0.42)
-    local curveLookBoost = 1 + math.clamp(curveStrength * 1.65, 0, 0.58)
-	local baseLook = math.clamp((egoForwardSpeed * preset.LookaheadScale + 28) * curveLookBoost, 36, 205)
+	local curveStrength = math.clamp(math.abs(roadA1) + math.abs(2 * roadA2 * math.max(40, egoForwardSpeed * 0.55)), 0, 0.42)
+	-- Horizon adaptif: lebih sigap saat kurva menguat, tetap stabil pada laju tinggi.
+	local curveLookBoost = 1 + math.clamp(curveStrength * 1.35, 0, 0.48)
+	local baseLook = math.clamp((egoForwardSpeed * preset.LookaheadScale + 24) * curveLookBoost, 38, 165)
 	local lookDist = primaryIsCutting
-			-- Mulai menggeser lebih dini; target jauh mengurangi gerakan mendadak saat sudah menempel NPC.
-			and math.clamp(math.min(math.max(72, primaryBlockerDist * 0.82), egoForwardSpeed * 0.58 + 58), 72, 225)
+			and math.clamp(math.min(math.max(38, primaryBlockerDist * 0.82), egoForwardSpeed * preset.CutLookaheadScale + 26), 38, 132)
 		or baseLook
 
 	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
@@ -3861,11 +3862,12 @@ local function executeNoHesiActuation(
 		rawAngle = 0
 	end
 
-	local speedSteerScale = math.clamp(390 / math.max(390, egoForwardSpeed), 0.72, 1)
-    local curveSteerBoost = 1 + math.clamp(curveStrength * 1.9, 0, 0.72)
+	local speedSteerScale = math.clamp(520 / math.max(520, egoForwardSpeed), 0.78, 1)
+	local curveSteerBoost = 1 + math.clamp(curveStrength * 2.1, 0, 0.78)
 	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * speedSteerScale * curveSteerBoost
 	local clampedAngle = math.clamp(rawAngle, -maxAngle, maxAngle)
 
+	-- Slew limiter berbasis dt agar respons cepat tetap halus dan konsisten antar-FPS.
 	local maxAngleStep = preset.SteerSlewRate * speedSteerScale * curveSteerBoost * dt
 	smoothedSteerAngle += math.clamp(clampedAngle - smoothedSteerAngle, -maxAngleStep, maxAngleStep)
 
@@ -3883,10 +3885,11 @@ local function executeNoHesiActuation(
 	local seatToRootRot = seat.CFrame.Rotation:Inverse() * root.CFrame.Rotation
 	local desiredRootRot = desiredSeatRot * seatToRootRot
 
-	local align = ensureActuator(root, preset.AlignResp)
-	align.MaxTorque = math.max(1.8e7, root.AssemblyMass * 34000)
-	local kinematicCap = (math.max(0, egoForwardSpeed) / 12) * 0.65
-    local yawCap = preset.MaxYawRate * math.clamp(390 / math.max(390, egoForwardSpeed), 0.76, 1) * (1 + math.clamp(curveStrength * 1.2, 0, 0.45))
+	local dynamicResp = preset.AlignResp * (1 + math.clamp(curveStrength * 0.85, 0, 0.45))
+	local align = ensureActuator(root, dynamicResp)
+	align.MaxTorque = math.max(2.2e7, root.AssemblyMass * 42000)
+	local kinematicCap = math.max(5.2, (math.max(0, egoForwardSpeed) / 12) * 0.90)
+	local yawCap = preset.MaxYawRate * math.clamp(520 / math.max(520, egoForwardSpeed), 0.80, 1) * (1 + math.clamp(curveStrength * 1.35, 0, 0.50))
 	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
 	align.CFrame = desiredRootRot
 
@@ -4163,17 +4166,16 @@ local function updateVisuals(egoPos: Vector3, egoForwardSpeed: number, egoW: num
 				col = Color3.fromRGB(255, 195, 50)
 			end
 
-            -- Radar NPC dipanjangkan: deteksi visual lebih awal dari bumper belakang NPC.
-            -- Garis tengah 90 st; fan diagonal 72 st dengan lebar 8 st.
+            -- Visual warning fan: 10 studs ke belakang NPC, melebar ke kiri/kanan.
             local rays = npcRearRadarLines[used3D]
             local npcCF = tr.model:GetPivot()
             local npcFwd = Vector3.new(npcCF.LookVector.X, 0, npcCF.LookVector.Z)
             if npcFwd.Magnitude < 0.01 then npcFwd = roadFwd else npcFwd = npcFwd.Unit end
             local npcRight = npcFwd:Cross(Vector3.yAxis).Unit
             local rear = tr.pos - npcFwd * (tr.length * 0.5 + 0.25) + Vector3.new(0, 1.0, 0)
-            local rearCenter = rear - npcFwd * 90
-            local rearLeft = rear - npcFwd * 72 - npcRight * 8
-            local rearRight = rear - npcFwd * 72 + npcRight * 8
+            local rearCenter = rear - npcFwd * 10
+            local rearLeft = rear - npcFwd * 8 - npcRight * 5
+            local rearRight = rear - npcFwd * 8 + npcRight * 5
             local rayColor = (tr.threat == "HAZARD" or tr.threat == "OVERTAKE") and Color3.fromRGB(255, 65, 65)
                 or Color3.fromRGB(255, 190, 55)
             setNpcRadarLine(rays.a, rear, rearCenter, rayColor)
