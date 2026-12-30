@@ -3276,6 +3276,19 @@ local function computeNextStepAdvisor(
 	end
 end
 
+-- Adaptive traffic pacing: follow a blocker safely when no passing corridor is available.
+local function getTrafficFollowThrottle(egoSpeed: number, npcSpeed: number, bumperGap: number, egoLength: number): number
+    local speed = math.max(0, egoSpeed)
+    local desiredGap = math.clamp(14 + speed * 0.48 + egoLength * 0.35, 22, 150)
+    local gapError = bumperGap - desiredGap
+    local targetSpeed = math.max(0, npcSpeed + math.clamp(gapError * 0.72, -85, 32))
+    local speedError = targetSpeed - speed
+    if gapError < -8 then
+        return math.clamp(speedError / 62, -1, -0.12)
+    end
+    return math.clamp(speedError / 85, -0.75, 0.55)
+end
+
 local function planSideBySideFarm(
 	egoForwardSpeed: number,
 	egoW: number,
@@ -3356,7 +3369,9 @@ local function planSideBySideFarm(
 			primaryIsCutting = false
 			primaryIsBlocked = true
 			primaryTargetFrac = getCurrentEgoFrac()
-			return primaryTargetFrac, 1.0, "SIDE FARM: SISI PENUH / GAS POLL"
+			local followThrottle = getTrafficFollowThrottle(egoForwardSpeed, npc.vLong, npc.bumperGap, egoL)
+			speedTargetOverride = math.max(0, npc.vLong)
+			return primaryTargetFrac, followThrottle, "SIDE FARM: PADAT / IKUT KECEPATAN NPC"
 		end
 	end
 	sideFarmSide = side
@@ -3367,10 +3382,11 @@ local function planSideBySideFarm(
 	local candidateFrac = worldXToFrac(desiredX, targetDist, egoW)
 	local pathSafe = isCutPathSafe(candidateFrac, egoForwardSpeed, egoW, egoL, 3.0, npc.model)
 	if not pathSafe then
-		speedTargetOverride = getConfiguredTargetSpeed()
+		speedTargetOverride = math.max(0, npc.vLong)
 		primaryIsCutting = false
 		primaryIsBlocked = true
-		return getCurrentEgoFrac(), 1.0, "SIDE FARM: JALUR BELUM AMAN / GAS POLL"
+		local followThrottle = getTrafficFollowThrottle(egoForwardSpeed, npc.vLong, npc.bumperGap, egoL)
+		return getCurrentEgoFrac(), followThrottle, "SIDE FARM: JALUR BELUM AMAN / IKUT NPC"
 	end
 	primaryTargetFrac = candidateFrac
 	committedTargetFrac = primaryTargetFrac
@@ -3385,8 +3401,13 @@ local function planSideBySideFarm(
 	local configuredMax = getConfiguredTargetSpeed()
 	local longitudinalGap = math.abs(npc.dLong)
 	local approachPhase = longitudinalGap > 34
-	speedTargetOverride = configuredMax
 	local throttle = 1.0
+	if longitudinalGap < math.clamp(egoForwardSpeed * 1.15, 45, 190) then
+		throttle = getTrafficFollowThrottle(egoForwardSpeed, npc.vLong, npc.bumperGap, egoL)
+		speedTargetOverride = math.max(0, npc.vLong + 18)
+	else
+		speedTargetOverride = configuredMax
+	end
 
 	local sideName = (side == -1) and "KIRI" or "KANAN"
 	local phaseLabel = approachPhase and "APPROACH FULL GAS" or "SIDE-BY-SIDE FULL GAS"
@@ -3408,7 +3429,10 @@ local function planNoHesiLidarCutUp(
 	local now = os.clock()
 	local evalSpeed = math.max(egoForwardSpeed, 35)
 	local egoFrac = getCurrentEgoFrac()
-	local actionZoneDist = math.clamp(evalSpeed * preset.ActionZoneTime, preset.ActionZoneMin, preset.ActionZoneMax)
+	local actionZoneDist = math.clamp(
+		evalSpeed * (preset.ActionZoneTime + 0.65) + (evalSpeed * evalSpeed) / (2 * 72) + 24,
+		math.max(150, preset.ActionZoneMin), 1250
+	)
 
 	-- 1. Kepadatan Tol di 3 Lajur Utama
 	local carsSameWay = 0
@@ -3700,8 +3724,10 @@ local function planNoHesiLidarCutUp(
 		nextAdvisorFrac = egoFrac
 		nextAdvisorText = "3 LAJUR PENUH!"
 		nextAdvisorState = "BLOCKED"
-		local brakeCmd = (blocker.ttc < preset.BrakeTTC or blocker.bumperGap < 32) and -0.95 or -0.42
-		return egoFrac, brakeCmd, "TERBLOKIR (REM)"
+		-- No safe slot: settle behind traffic instead of accelerating into its rear.
+		local followThrottle = getTrafficFollowThrottle(egoForwardSpeed, blocker.vLong, blocker.bumperGap, egoL)
+		speedTargetOverride = math.max(0, blocker.vLong)
+		return egoFrac, followThrottle, "PADAT: FOLLOW / TUNGGU CELAH"
 	end
 
 	lockedBlockerModel = blocker.model
@@ -4329,8 +4355,8 @@ local HSS = {
     LastReason = "",
     -- Conservative game-physics estimate; tune only after observing actual braking.
     DecelEstimate = 55,
-    ReactionTime = 0.22,
-    SafetyMargin = 22,
+    ReactionTime = 0.30,
+    SafetyMargin = 38,
 }
 
 local HSS_BIND_NAME = "TESLA_FSD_HIGH_SPEED_SAFETY_SUPERVISOR"
@@ -4352,7 +4378,7 @@ RunService:BindToRenderStep(HSS_BIND_NAME, Enum.RenderPriority.Last.Value, funct
     local egoLong = vel:Dot(roadFwd)
     local egoLat = vel:Dot(roadRight)
     local speed = math.max(0, egoLong)
-    local decel = math.max(18, HSS.DecelEstimate)
+    local decel = math.clamp(HSS.DecelEstimate, 32, 72)
     local reactionDist = speed * HSS.ReactionTime
     local brakeDist = (speed * speed) / (2 * decel)
     local stopDist = reactionDist + brakeDist + HSS.SafetyMargin
