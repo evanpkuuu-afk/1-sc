@@ -31,19 +31,13 @@ type LidarBeamSpec = {
 
 local SurroundLidarSpecs: { LidarBeamSpec } = {
 	-- 7 Sinar Depan Rapat (Jarak Jauh 210st)
-	{ angleDeg = 0, maxRange = 360, sector = "FRONT" },
-	{ angleDeg = -4, maxRange = 340, sector = "FRONT" },
-	{ angleDeg = 4, maxRange = 340, sector = "FRONT" },
+	{ angleDeg = 0, maxRange = 210, sector = "FRONT" },
 	{ angleDeg = -8, maxRange = 210, sector = "FRONT" },
 	{ angleDeg = 8, maxRange = 210, sector = "FRONT" },
 	{ angleDeg = -16, maxRange = 200, sector = "FRONT" },
 	{ angleDeg = 16, maxRange = 200, sector = "FRONT" },
 	{ angleDeg = -24, maxRange = 185, sector = "FRONT" },
-	{ angleDeg = 24, maxRange = 300, sector = "FRONT" },
-	{ angleDeg = -32, maxRange = 260, sector = "FRONT_L" },
-	{ angleDeg = 32, maxRange = 260, sector = "FRONT_R" },
-	{ angleDeg = -52, maxRange = 190, sector = "FRONT_L" },
-	{ angleDeg = 52, maxRange = 190, sector = "FRONT_R" },
+	{ angleDeg = 24, maxRange = 185, sector = "FRONT" },
 	-- 4 Sinar Serong Depan (Deteksi Potongan Diagonal)
 	{ angleDeg = -42, maxRange = 95, sector = "FRONT_L" },
 	{ angleDeg = 42, maxRange = 95, sector = "FRONT_R" },
@@ -75,7 +69,7 @@ local Config = {
 
 	LaneFractions = { 0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.92 },
 	RoadScanDistances = { 16, 38, 64, 94, 128 },
-	LidarMaxRange = 360, -- diperbarui adaptif terhadap kecepatan ego
+	LidarMaxRange = 210,
 
 	DefaultCarW = 7.0,
 	DefaultCarL = 16.0,
@@ -1847,8 +1841,7 @@ local function updateSurroundLidar360(egoPos: Vector3, seatFwd: Vector3, egoW: n
 
 	for idx, spec in ipairs(SurroundLidarSpecs) do
 		local angDeg = spec.angleDeg
-		local frontScale = (spec.sector == "FRONT" or spec.sector == "FRONT_L" or spec.sector == "FRONT_R") and 1.0 or 0.42
-		local maxRange = math.max(spec.maxRange, Config.LidarMaxRange * frontScale)
+		local maxRange = spec.maxRange
 		local rad = math.rad(angDeg)
 		local beamDir = rotateVecY(seatFwd, rad).Unit
 		local dirLat = beamDir:Dot(roadRight)
@@ -3332,25 +3325,12 @@ local function planSideBySideFarm(
 
 	-- Periksa kendaraan lain di koridor samping yang akan ditempati.
 	local function sideIsClear(candidateX: number): boolean
-		-- Prediksi koridor 2D, bukan hanya memeriksa posisi NPC saat ini.
-		-- Simulasikan perpindahan ego ke sisi target dan kendaraan lain selama 3.2 s.
-		local horizon = math.clamp(2.2 + egoForwardSpeed / 650, 2.2, 4.0)
-		local step = 0.20
-		local sideHalf = (egoW * 0.5) + 1.0
 		for _, other in ipairs(activeTargets) do
-			if other.model ~= npc.model then
-				for t = 0, horizon, step do
-					local egoLongAt = egoForwardSpeed * t
-					local otherLongAt = other.dLong + other.vLong * t
-					local otherLatAt = other.dLat + other.vLat * t
-					local blend = math.clamp(t / math.max(0.45, horizon * 0.62), 0, 1)
-					local egoLatAt = candidateX * blend
-					local longClearance = (egoL + other.length) * 0.5 + 4.0
-					local latClearance = sideHalf + other.width * 0.5 + 2.2
-					if math.abs(otherLongAt - egoLongAt) < longClearance
-						and math.abs(otherLatAt - egoLatAt) < latClearance then
-						return false
-					end
+			if other.model ~= npc.model and not other.isOncoming then
+				local longOverlap = math.abs(other.dLong - npc.dLong) < ((other.length + npc.length) * 0.5 + 5.0)
+				local lateralOverlap = math.abs(other.dLat - candidateX) < ((other.width + egoW) * 0.5 + 1.8)
+				if longOverlap and lateralOverlap then
+					return false
 				end
 			end
 		end
@@ -3383,7 +3363,7 @@ local function planSideBySideFarm(
 
 	local desiredX = (side == -1) and leftX or rightX
 	desiredX = math.clamp(desiredX, roadL + roadPad, roadR - roadPad)
-	local targetDist = math.clamp(math.max(npc.dLong, egoForwardSpeed * 0.85), 32, 260)
+	local targetDist = math.clamp(npc.dLong, 24, 92)
 	local candidateFrac = worldXToFrac(desiredX, targetDist, egoW)
 	local pathSafe = isCutPathSafe(candidateFrac, egoForwardSpeed, egoW, egoL, 3.0, npc.model)
 	if not pathSafe then
@@ -4238,6 +4218,91 @@ local function updateVisuals(egoPos: Vector3, egoForwardSpeed: number, egoW: num
 end
 
 -- ========================================================================
+-- 16B. DENSE-TRAFFIC PREDICTIVE CUT-UP (FAN / LIGHT-CONE MATH)
+-- Uji seluruh koridor kandidat dengan prediksi posisi relatif NPC.
+-- Gas tetap penuh saat ada koridor yang terbukti aman; tidak memaksa
+-- pindah jalur bila semua koridor tertutup.
+-- ========================================================================
+local function evaluatePredictiveCutup(
+    egoSpeed: number,
+    egoW: number,
+    egoL: number,
+    preferredFrac: number
+): (number, boolean, number, string)
+    local speed = math.max(egoSpeed, 1)
+    local egoFrac = getCurrentEgoFrac()
+    local horizon = math.clamp(speed * 2.45, 220, 1000)
+    local cutDist = math.clamp(speed * 0.72, 65, 260)
+    local samples = 26
+    local halfLongBase = egoL * 0.5
+    local bestFrac = preferredFrac
+    local bestScore = -math.huge
+    local bestSafe = false
+    local bestThreatGap = math.huge
+
+    local function pathIsSafe(candidateFrac: number): (boolean, number)
+        local minClearance = math.huge
+        for i = 0, samples do
+            local sDist = horizon * (i / samples)
+            local t = sDist / speed
+            local u = math.clamp(sDist / cutDist, 0, 1)
+            local blend = u * u * u * (u * (u * 6 - 15) + 10)
+            local pathFrac = egoFrac + (candidateFrac - egoFrac) * blend
+            local egoLat = sampleLaneX(pathFrac, sDist, egoW)
+
+            for _, tr in ipairs(activeTargets) do
+                if tr.model and tr.model.Parent then
+                    -- Prediksi NPC terhadap gerak ego; berlaku juga untuk mobil dari belakang.
+                    local npcLong = tr.dLong + (tr.vLong - speed) * t
+                    local npcLat = tr.dLat + tr.vLat * t
+                    local longClear = math.abs(npcLong - sDist) - (halfLongBase + tr.length * 0.5 + 5.0)
+                    local latClear = math.abs(npcLat - egoLat) - (egoW * 0.5 + tr.width * 0.5 + 2.8)
+                    if longClear < 0 and latClear < 0 then
+                        return false, math.min(minClearance, math.max(0, tr.dLong))
+                    end
+                    if longClear < 24 then
+                        minClearance = math.min(minClearance, math.max(0, latClear))
+                    end
+                end
+            end
+        end
+        return true, minClearance
+    end
+
+    -- Bila koridor pilihan planner masih aman, jangan membuat gerakan tambahan.
+    local preferredSafe = pathIsSafe(preferredFrac)
+    if preferredSafe then
+        return preferredFrac, false, math.huge, "PLANNER PATH CLEAR"
+    end
+
+    for _, candidateFrac in ipairs(Config.LaneFractions) do
+        local safeByTracker, trackerRunway = isCutPathSafe(
+            candidateFrac, speed, egoW, egoL, StylePresets[Config.DrivingStyle].PassMargin, nil
+        )
+        local safeByPrediction, predictedRunway = pathIsSafe(candidateFrac)
+        if safeByTracker and safeByPrediction then
+            local runway = math.min(trackerRunway, predictedRunway)
+            local lateralMove = math.abs(candidateFrac - egoFrac)
+            -- Utamakan ruang bebas yang panjang, tetapi hindari perpindahan berlebihan.
+            local score = (runway == math.huge and horizon or runway)
+                - lateralMove * 46
+                - math.abs(candidateFrac - preferredFrac) * 18
+            if score > bestScore then
+                bestScore = score
+                bestFrac = candidateFrac
+                bestSafe = true
+                bestThreatGap = runway
+            end
+        end
+    end
+
+    if bestSafe then
+        return bestFrac, true, bestThreatGap, "PREDICTIVE CUT-UP"
+    end
+    return preferredFrac, false, 0, "NO SAFE CORRIDOR"
+end
+
+-- ========================================================================
 -- 17. LOOP UTAMA REAL-TIME (HEARTBEAT — 360° RADAR & TEMBOK 60 HZ!)
 -- ========================================================================
 local registryAccum = 1.0
@@ -4288,9 +4353,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 	local horizVel = Vector3.new(curVel.X, 0, curVel.Z)
 	local egoSpeedAlongRoad = horizVel:Dot(roadFwd)
 	local egoForwardSpeed = (egoSpeedAlongRoad >= -1) and horizVel.Magnitude or 0
-	local lookahead = math.clamp(math.max(egoForwardSpeed, 35) * 7.0, 260, 1800)
-	-- Radar horizon berbasis waktu tempuh: lebih jauh saat cepat, tetap rapat saat lambat.
-	Config.LidarMaxRange = math.clamp(egoForwardSpeed * 3.2 + 150, 180, 1500)
+	local lookahead = math.clamp(math.max(egoForwardSpeed, 45) * 4.8, 300, 1200)
 
 	registryAccum += dt
 	if registryAccum >= 0.12 then
@@ -4319,6 +4382,28 @@ RunService.Heartbeat:Connect(function(dt: number)
 	-- 2. Planner Strict Nearest-First + No-Hesi + Tembok Virtual
 	local manualSteer = Config.Enabled and getManualSteerInput() or 0
 	local targetFrac, throttleCmd, decision = planNoHesiLidarCutUp(seatFwd, egoForwardSpeed, cachedEgoW, cachedEgoL, manualSteer)
+
+    -- Dense-traffic cut-up: ganti target hanya bila koridor planner diprediksi
+    -- bertabrakan dan ada jalur alternatif yang lolos pemeriksaan 2D multi-sampel.
+    if Config.Enabled and manualSteer == 0 and egoForwardSpeed > 24 then
+        local cutFrac, didCut, cutGap, cutReason = evaluatePredictiveCutup(
+            egoForwardSpeed, cachedEgoW, cachedEgoL, targetFrac
+        )
+        if didCut then
+            targetFrac = cutFrac
+            primaryTargetFrac = cutFrac
+            committedTargetFrac = cutFrac
+            nextAdvisorFrac = cutFrac
+            primaryIsCutting = true
+            primaryIsBlocked = false
+            primaryBlockerDist = math.clamp(cutGap, 60, 1000)
+            speedTargetOverride = getConfiguredTargetSpeed()
+            throttleCmd = 1.0
+            decision = string.format("DENSE CUT-UP FULL GAS | CLEAR %.0fst", cutGap)
+        elseif cutReason == "NO SAFE CORRIDOR" then
+            decision = "TRAFFIC PACKED | NO SAFE CUT"
+        end
+    end
 
 	-- 3. Render 360° Surround Radar (Halo Ring + 20 Sinar) + Tembok Virtual (60 Hz Instan!)
 	renderSurroundRadarAndWallInstant(egoPos, seatFwd, cachedEgoW, cachedEgoL)
@@ -4401,17 +4486,20 @@ RunService:BindToRenderStep(HSS_BIND_NAME, Enum.RenderPriority.Last.Value, funct
             -- If closing is slow, still test whether current lane occupancy is unsafe.
             local horizon = math.clamp(math.max(1.0, stopDist / math.max(speed, 1)), 1.0, 5.0)
             local tCheck = (tLong < horizon) and tLong or horizon
-            local predictedLat = tr.latFromMyLane + relLat * tCheck
-            local lateralMin = math.min(tr.latFromMyLane, predictedLat)
-            local lateralMax = math.max(tr.latFromMyLane, predictedLat)
-            local lateralOverlap = lateralMax >= -halfWidth and lateralMin <= halfWidth
+            local predictedNpcLat = tr.dLat + tr.vLat * tCheck
+            local egoTravel = math.max(0, speed * tCheck)
+            local pathU = math.clamp(egoTravel / math.clamp(speed * 0.72, 65, 260), 0, 1)
+            local pathBlend = pathU * pathU * pathU * (pathU * (pathU * 6 - 15) + 10)
+            local pathFrac = getCurrentEgoFrac() + (primaryTargetFrac - getCurrentEgoFrac()) * pathBlend
+            local predictedEgoLat = sampleLaneX(pathFrac, egoTravel, cachedEgoW)
+            local lateralOverlap = math.abs(predictedNpcLat - predictedEgoLat) <= halfWidth
 
             -- Only vehicles ahead or already overlapping longitudinally are braking threats.
             local longitudinalThreat = (gap > -cachedEgoL and (relLong > 0.5 or gap <= 0))
             if longitudinalThreat and lateralOverlap then
                 local projectedGap = gap - math.max(0, relLong) * HSS.ReactionTime
                 local requiredGap = (speed * speed) / (2 * decel) + HSS.SafetyMargin
-                local imminent = (tLong <= 0.28) or (gap <= 0 and lateralOverlap)
+                local imminent = (tLong <= 0.85) or (projectedGap <= requiredGap)
                 if imminent then
                     local score = math.max(0, gap) / math.max(1, relLong)
                     if score < dangerScore then
