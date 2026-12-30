@@ -81,8 +81,9 @@ local Config = {
 
 -- State v15.7: anti-telat baca NPC + recovery tabrakan
 local Flash = {
+	noBrake = true, -- padat tetap gas, tidak pernah rem otomatis (NO_HESI)
 	crashRecovery = false, -- gaspol otomatis setelah nabrak: MATI
-	laneTime = 0.35, -- perkiraan detik untuk pindah lajur
+	laneTime = 0.22, -- perkiraan detik untuk pindah lajur
 	lastSpeed = 0, recoverUntil = 0, recoverSide = 1, recoverSpeed = 0,
 	stuckTime = 0, brakeFloor = 40,
 }
@@ -4405,7 +4406,7 @@ local function evaluatePredictiveCutup(
             if tr.model.Parent then
                 -- Gerak relatif memanjang: |dLong + rv*t| < halfLong
                 local rv = tr.vLong - speed
-                local halfLong = (egoL + tr.length) * 0.5 + 3.0
+                local halfLong = (egoL + tr.length) * 0.5 + 1.5
                 local t1, t2 = 0, HORIZON
                 if math.abs(rv) > 0.5 then
                     local ta = (-halfLong - tr.dLong) / rv
@@ -4420,7 +4421,7 @@ local function evaluatePredictiveCutup(
                     local shift, slope = curveAt(tr.dLong)
                     local offset = tr.dLat - shift
                     local slide = math.clamp(tr.vLat - tr.vLong * slope, -30, 30)
-                    local halfWide = (egoW + tr.width) * 0.5 + 1.2
+                    local halfWide = (egoW + tr.width) * 0.5 + 0.5
 
                     for i = 0, 8 do
                         local t = t1 + (t2 - t1) * i / 8
@@ -4460,7 +4461,7 @@ local function evaluatePredictiveCutup(
     if bestTTC >= HORIZON or bestTTC > 1.4 then
         return bestFrac, true, bestTTC * speed, "PREDICTIVE CUT-UP"
     end
-    if bestTTC > preferredTTC + 0.2 then
+    if bestTTC > preferredTTC + 0.05 then
         return bestFrac, false, bestTTC * speed, "DODGE"
     end
     return preferredFrac, false, 0, "NO SAFE CORRIDOR"
@@ -4590,10 +4591,11 @@ RunService.Heartbeat:Connect(function(dt: number)
             committedTargetFrac = cutFrac
             primaryIsCutting = true
             primaryBlockerDist = math.clamp(cutGap, 40, 1000)
-            decision = "HINDARI: CARI RUANG TERPANJANG"
+            primaryIsBlocked = false
+            decision = "SATSET: CELAH TERPANJANG"
         elseif cutReason == "NO SAFE CORRIDOR" then
-            decision = "PADAT: MENUNGGU CELAH"
-            local follow = Flash.followSpeed(egoForwardSpeed, cachedEgoW)
+            decision = "PADAT: GAS, CARI CELAH"
+            local follow = (not Flash.noBrake) and Flash.followSpeed(egoForwardSpeed, cachedEgoW) or nil
             if follow then
                 Flash.brakeFloor = follow
                 throttleCmd = -1.0
@@ -4605,6 +4607,13 @@ RunService.Heartbeat:Connect(function(dt: number)
             end
         end
     end
+
+	-- Tanpa rem: semua perintah rem otomatis diganti gas penuh
+	if Flash.noBrake and Config.DrivingStyle == "NO_HESI" and manualSteer == 0 and throttleCmd < 1
+		and egoForwardSpeed < getConfiguredTargetSpeed() then
+		throttleCmd = 1.0
+		decision = "SATSET: FULL GAS"
+	end
 
 	-- 3. Render 360° Surround Radar (Halo Ring + 20 Sinar) + Tembok Virtual (60 Hz Instan!)
 	renderSurroundRadarAndWallInstant(egoPos, seatFwd, cachedEgoW, cachedEgoL)
