@@ -1,8 +1,8 @@
 --!strict
 --[[
 	========================================================================
-	TESLA FSD HIGHWAY AI v15.0 — 360° SURROUND RADAR + STRICT NEAREST-FIRST
-	- 20-Beam 360° Surround LiDAR + 3D Halo Ring Mengelilingi Mobil (60 Hz)
+	TESLA FSD HIGHWAY AI v15.0 — LONG FRONT RADAR + STRICT NEAREST-FIRST
+	- 20-Beam LiDAR: 700st Front Priority + Side/Rear Blindspot Backup (60 Hz)
 	- Strict Nearest-First Blocker Lock + Auto-Preempt (Anti Lompat Mobil!)
 	- Curve-Compensated Lane Check + Bumper-to-Bumper Distance + Physical Ray
 	- True BoundingBox Center Tracking + Recursive Traffic Folder Discovery
@@ -30,19 +30,19 @@ type LidarBeamSpec = {
 }
 
 local SurroundLidarSpecs: { LidarBeamSpec } = {
-	-- 7 Sinar Depan Rapat (Jarak Jauh 210st)
-	{ angleDeg = 0, maxRange = 210, sector = "FRONT" },
-	{ angleDeg = -8, maxRange = 210, sector = "FRONT" },
-	{ angleDeg = 8, maxRange = 210, sector = "FRONT" },
-	{ angleDeg = -16, maxRange = 200, sector = "FRONT" },
-	{ angleDeg = 16, maxRange = 200, sector = "FRONT" },
-	{ angleDeg = -24, maxRange = 185, sector = "FRONT" },
-	{ angleDeg = 24, maxRange = 185, sector = "FRONT" },
+	-- 7 Sinar Depan Rapat (Long-Range 700st)
+	{ angleDeg = 0, maxRange = 700, sector = "FRONT" },
+	{ angleDeg = -8, maxRange = 700, sector = "FRONT" },
+	{ angleDeg = 8, maxRange = 700, sector = "FRONT" },
+	{ angleDeg = -16, maxRange = 660, sector = "FRONT" },
+	{ angleDeg = 16, maxRange = 660, sector = "FRONT" },
+	{ angleDeg = -24, maxRange = 620, sector = "FRONT" },
+	{ angleDeg = 24, maxRange = 620, sector = "FRONT" },
 	-- 4 Sinar Serong Depan (Deteksi Potongan Diagonal)
-	{ angleDeg = -42, maxRange = 95, sector = "FRONT_L" },
-	{ angleDeg = 42, maxRange = 95, sector = "FRONT_R" },
-	{ angleDeg = -64, maxRange = 72, sector = "FRONT_L" },
-	{ angleDeg = 64, maxRange = 72, sector = "FRONT_R" },
+	{ angleDeg = -42, maxRange = 440, sector = "FRONT_L" },
+	{ angleDeg = 42, maxRange = 440, sector = "FRONT_R" },
+	{ angleDeg = -64, maxRange = 300, sector = "FRONT_L" },
+	{ angleDeg = 64, maxRange = 300, sector = "FRONT_R" },
 	-- 4 Sinar Samping / Blindspot Kiri-Kanan
 	{ angleDeg = -90, maxRange = 56, sector = "SIDE_L" },
 	{ angleDeg = 90, maxRange = 56, sector = "SIDE_R" },
@@ -69,12 +69,12 @@ local Config = {
 
 	LaneFractions = { 0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.92 },
 	RoadScanDistances = { 16, 38, 64, 94, 128 },
-	LidarMaxRange = 210,
+	LidarMaxRange = 700,
 
 	DefaultCarW = 7.0,
 	DefaultCarL = 16.0,
 	RearWallClearMargin = 2.4,
-	WallPreviewMaxDist = 260,
+	WallPreviewMaxDist = 780,
 	MinSteerSpeed = 8,
 	FullSteerSpeed = 24,
 }
@@ -124,7 +124,7 @@ local StylePresets = {
 		PlayerExtraMargin = 2.0,
 		ActionZoneTime = 2.25,
 		ActionZoneMin = 125,
-		ActionZoneMax = 420,
+		ActionZoneMax = 780,
 		LookaheadScale = 0.40,
 		CutLookaheadScale = 0.38,
 		CruiseMaxAngle = 0.34,
@@ -335,6 +335,7 @@ local primaryTargetFrac = 0.50
 local primaryIsCutting = false
 local primaryIsBlocked = false
 local primaryBlockerDist = 0
+local primaryEmergencySteer = false
 
 local wallState: ClearanceWallState = {
 	active = false,
@@ -631,7 +632,7 @@ local canvasTag = Instance.new("TextLabel")
 canvasTag.Size = UDim2.new(1, -12, 0, 16)
 canvasTag.Position = UDim2.fromOffset(6, 4)
 canvasTag.BackgroundTransparency = 1
-canvasTag.Text = "360° SURROUND RADAR | STRICT NEAREST | NO-HESI"
+canvasTag.Text = "LONG FRONT RADAR 700st | FRONT PRIORITY | NO-HESI"
 canvasTag.TextColor3 = Color3.fromRGB(125, 150, 180)
 canvasTag.Font = Enum.Font.GothamBold
 canvasTag.TextSize = 8
@@ -1593,9 +1594,9 @@ local function refreshVehicleRegistry(egoPos: Vector3, refFwd: Vector3, egoModel
 	end
 	overlap.FilterDescendantsInstances = excl
 
-	local boxCenter = egoPos + refFwd * 105 + Vector3.new(0, 4, 0)
+	local boxCenter = egoPos + refFwd * 300 + Vector3.new(0, 4, 0)
 	local boxCF = CFrame.lookAt(boxCenter, boxCenter + refFwd)
-	local parts = Workspace:GetPartBoundsInBox(boxCF, Vector3.new(135, 22, 380), overlap)
+	local parts = Workspace:GetPartBoundsInBox(boxCF, Vector3.new(150, 26, 850), overlap)
 	for _, part in ipairs(parts) do
 		if part:IsA("VehicleSeat") or part.AssemblyLinearVelocity.Magnitude > 1.5 or not part.Anchored then
 			local mdl = findTopVehicleModel(part)
@@ -2910,13 +2911,20 @@ local function renderSurroundRadarAndWallInstant(egoPos: Vector3, seatFwd: Vecto
 	local anyClose360 = (lidarFrontMinDist < 55) or (lidarLeftSideMin < 18) or (lidarRightSideMin < 18) or (lidarRearMin < 22)
 	ringInnerStroke.Color = anyClose360 and Color3.fromRGB(255, 80, 85) or Color3.fromRGB(60, 195, 235)
 
-	-- 1. 20 Sinar Laser Radar 360° (3D + Garis & Titik HUD 2D)
+	-- 1. Sinar Laser Radar (Front Long-Range + Side/Rear Blindspot)
 	for i, beam in ipairs(lidarBeams) do
 		local line3D = lidarLines3D[i]
 		local rRay = radarLidarRays[i]
 		local rDot = radarLidarDots[i]
 
 		local isFront = (beam.sector == "FRONT")
+		local isFrontVisual = isFront or beam.sector == "FRONT_L" or beam.sector == "FRONT_R"
+		if not isFrontVisual then
+			if line3D then line3D.Transparency = 1 end
+			if rRay then rRay.Visible = false end
+			if rDot then rDot.Visible = false end
+			continue
+		end
 		local dangerThresh = isFront and 88 or 24
 		local warnThresh = isFront and 155 or 42
 
@@ -2996,6 +3004,11 @@ local function renderSurroundRadarAndWallInstant(egoPos: Vector3, seatFwd: Vecto
 				degNorm -= 360
 			end
 			local ringCol = Color3.fromRGB(55, 225, 255)
+			-- Tampilkan hanya busur radar depan (+/- 72°); sensor samping/belakang tetap aktif secara logika.
+			if math.abs(degNorm) > 72 then
+				ringSegments3D[i].Transparency = 1
+				continue
+			end
 			for _, b in ipairs(lidarBeams) do
 				local aDiff = math.abs(((b.angleDeg - degNorm + 180) % 360) - 180)
 				if aDiff <= 22 and b.hitType == "NPC" then
@@ -3406,6 +3419,7 @@ local function planNoHesiLidarCutUp(
 	speedTargetOverride = nil
 	local preset = StylePresets[Config.DrivingStyle]
 	local now = os.clock()
+	primaryEmergencySteer = false
 	local evalSpeed = math.max(egoForwardSpeed, 35)
 	local egoFrac = getCurrentEgoFrac()
 	local actionZoneDist = math.clamp(evalSpeed * preset.ActionZoneTime, preset.ActionZoneMin, preset.ActionZoneMax)
@@ -3562,7 +3576,12 @@ local function planNoHesiLidarCutUp(
 		return primaryTargetFrac, throttle, decision
 	end
 
-	-- 7. ADA BLOCKER TERDEKAT -> UPDATE TEMBOK & ANALISA CELAH + BLINDSPOT 360°!
+	-- 7. ADA BLOCKER TERDEKAT -> UPDATE TEMBOK & ANALISA CELAH.
+	-- Emergency trigger: NPC di koridor depan harus memicu respons belok sebelum bumper bersentuhan.
+	local centerCorridorThreat = math.abs(blocker.latFromMyLane)
+		< ((egoW * 0.5) + (blocker.width * 0.5) + 3.0)
+	local emergencyHorizon = math.max(125, egoForwardSpeed * 0.90)
+	primaryEmergencySteer = centerCorridorThreat and blocker.bumperGap <= emergencyHorizon
 	updateVirtualClearanceWall(blocker, egoL, true)
 	primaryBlockerDist = math.max(0, blocker.bumperGap)
 	local roadL, roadR = sampleCarriagewayAt(math.max(0, blocker.dLong))
@@ -3822,9 +3841,13 @@ local function executeNoHesiActuation(
 
 	local speedSteerScale = math.clamp(390 / math.max(390, egoForwardSpeed), 0.72, 1)
 	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * speedSteerScale
+	if primaryEmergencySteer then
+		maxAngle = math.max(maxAngle, 0.72 * speedGate)
+	end
 	local clampedAngle = math.clamp(rawAngle, -maxAngle, maxAngle)
 
-	local maxAngleStep = preset.SteerSlewRate * speedSteerScale * dt
+	local steerRate = primaryEmergencySteer and 18.0 or preset.SteerSlewRate
+	local maxAngleStep = steerRate * speedSteerScale * dt
 	smoothedSteerAngle += math.clamp(clampedAngle - smoothedSteerAngle, -maxAngleStep, maxAngleStep)
 
 	local desiredFlatFwd = rotateVecY(seatFwd, smoothedSteerAngle).Unit
@@ -3841,10 +3864,10 @@ local function executeNoHesiActuation(
 	local seatToRootRot = seat.CFrame.Rotation:Inverse() * root.CFrame.Rotation
 	local desiredRootRot = desiredSeatRot * seatToRootRot
 
-	local align = ensureActuator(root, preset.AlignResp)
+	local align = ensureActuator(root, primaryEmergencySteer and 48 or preset.AlignResp)
 	align.MaxTorque = math.max(1.8e7, root.AssemblyMass * 34000)
-	local kinematicCap = (math.max(0, egoForwardSpeed) / 12) * 0.65
-	local yawCap = preset.MaxYawRate * math.clamp(390 / math.max(390, egoForwardSpeed), 0.76, 1)
+	local kinematicCap = (math.max(0, egoForwardSpeed) / 12) * (primaryEmergencySteer and 0.90 or 0.65)
+	local yawCap = (primaryEmergencySteer and 8.0 or preset.MaxYawRate) * math.clamp(390 / math.max(390, egoForwardSpeed), 0.76, 1)
 	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
 	align.CFrame = desiredRootRot
 
