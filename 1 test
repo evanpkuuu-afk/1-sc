@@ -81,6 +81,8 @@ local Config = {
 
 -- State v15.7: anti-telat baca NPC + recovery tabrakan
 local Flash = {
+	rideHeight = 0, -- tinggi normal mobil dari aspal (dipelajari otomatis)
+	cornerGrip = 450, -- makin besar makin ngebut di tikungan
 	noBrake = true, -- padat tetap gas, tidak pernah rem otomatis (NO_HESI)
 	crashRecovery = false, -- gaspol otomatis setelah nabrak: MATI
 	laneTime = 0.22, -- perkiraan detik untuk pindah lajur
@@ -4005,7 +4007,48 @@ local function executeNoHesiActuation(
 	Flash.lastSpeed = nextSpeed
 	local finalHoriz = moveDir * nextSpeed
 
-	if recovering or math.abs(curVertY) < 22 then
+	-- Anti terbang: kecepatan vertikal mengikuti kemiringan aspal
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.RespectCanCollide = true
+	local skip: { Instance } = { visualsFolder }
+	if cachedEgoModel then table.insert(skip, cachedEgoModel) end
+	if localPlayer.Character then table.insert(skip, localPlayer.Character) end
+	rayParams.FilterDescendantsInstances = skip
+	local ground = Workspace:Raycast(root.Position, Vector3.new(0, -30, 0), rayParams)
+	local airborne = true
+	if ground and ground.Normal.Y > 0.6 then
+		if Flash.rideHeight == 0 and egoForwardSpeed < 100 and math.abs(curVertY) < 3 then
+			Flash.rideHeight = ground.Distance
+		end
+		local ride = Flash.rideHeight > 0 and Flash.rideHeight or ground.Distance
+		airborne = ground.Distance > ride + 3
+		-- n . v = 0 artinya bergerak sejajar permukaan jalan
+		local slopeVy = -(ground.Normal.X * finalHoriz.X + ground.Normal.Z * finalHoriz.Z) / ground.Normal.Y
+		curVertY = airborne and math.min(curVertY, -40)
+			or (slopeVy + math.clamp((ride - ground.Distance) * 10, -40, 20))
+	else
+		curVertY = math.min(curVertY, 0)
+	end
+
+	-- Infinity tanpa batas angka, tapi tahan diri hanya saat berbahaya
+	if Config.UnlimitedSpeed then
+		local limit = math.huge
+		if math.abs(roadCurvature) > 0.0006 then
+			limit = math.max(250, math.sqrt(Flash.cornerGrip / math.abs(roadCurvature)))
+		end
+		local lEdge, rEdge = sampleCarriagewayAt(60)
+		if airborne or lEdge > 0 or rEdge < 0 or math.abs(lastEgoHeadingErr) > 0.45 then
+			limit = math.min(limit, 250) -- melayang / keluar jalur / mobil miring
+		end
+		if nextSpeed > limit then
+			nextSpeed = math.max(limit, egoForwardSpeed - 600 * dt)
+			finalHoriz = moveDir * nextSpeed
+			Flash.lastSpeed = nextSpeed
+		end
+	end
+
+	do
 		root.AssemblyLinearVelocity = Vector3.new(finalHoriz.X, curVertY, finalHoriz.Z)
 	end
 
