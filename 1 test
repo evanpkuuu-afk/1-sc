@@ -1,7 +1,7 @@
 --!strict
 --[[
 	========================================================================
-	TESLA FSD HIGHWAY AI v15.0 — 360° SURROUND RADAR + STRICT NEAREST-FIRST
+	TESLA FSD HIGHWAY AI v15.3 — FLASH REACTION STEERING + 360° RADAR
 	- 20-Beam 360° Surround LiDAR + 3D Halo Ring Mengelilingi Mobil (60 Hz)
 	- Strict Nearest-First Blocker Lock + Auto-Preempt (Anti Lompat Mobil!)
 	- Curve-Compensated Lane Check + Bumper-to-Bumper Distance + Physical Ray
@@ -126,13 +126,13 @@ local StylePresets = {
 		ActionZoneMin = 180,
 		ActionZoneMax = 1000,
 		-- Respons cepat untuk NO_HESI: horizon lebih pendek agar target belok segera terbaca.
-		LookaheadScale = 0.33,
-		CutLookaheadScale = 0.30,
-		CruiseMaxAngle = 0.46,
-		CutMaxAngle = 0.66,
-		SteerSlewRate = 13.5,
-		AlignResp = 46,
-		MaxYawRate = 8.2,
+		LookaheadScale = 0.27,
+		CutLookaheadScale = 0.23,
+		CruiseMaxAngle = 0.52,
+		CutMaxAngle = 0.72,
+		SteerSlewRate = 17.5,
+		AlignResp = 58,
+		MaxYawRate = 10.5,
 		LatVelocityAssist = 0.88,
 		BrakeTTC = 1.10,
 		AccelRate = 260,
@@ -593,7 +593,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -46, 1, 0)
 titleLbl.Position = UDim2.fromOffset(12, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "TESLA FSD v15.1 // NO-HESI + NPC REAR RADAR + CURVE ASSIST"
+titleLbl.Text = "TESLA FSD v15.3 // FLASH REACTION STEERING + NO-HESI"
 titleLbl.TextColor3 = Color3.fromRGB(95, 225, 255)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
@@ -3843,10 +3843,10 @@ local function executeNoHesiActuation(
 	-- NO-HESI melihat lebih jauh saat laju naik agar perpindahan jalur tidak mendadak.
 	local curveStrength = math.clamp(math.abs(roadA1) + math.abs(2 * roadA2 * math.max(40, egoForwardSpeed * 0.55)), 0, 0.42)
 	-- Horizon adaptif: lebih sigap saat kurva menguat, tetap stabil pada laju tinggi.
-	local curveLookBoost = 1 + math.clamp(curveStrength * 1.35, 0, 0.48)
-	local baseLook = math.clamp((egoForwardSpeed * preset.LookaheadScale + 24) * curveLookBoost, 38, 165)
+	local curveLookBoost = 1 + math.clamp(curveStrength * 0.95, 0, 0.34)
+	local baseLook = math.clamp((egoForwardSpeed * preset.LookaheadScale + 18) * curveLookBoost, 30, 148)
 	local lookDist = primaryIsCutting
-			and math.clamp(math.min(math.max(38, primaryBlockerDist * 0.82), egoForwardSpeed * preset.CutLookaheadScale + 26), 38, 132)
+			and math.clamp(math.min(math.max(32, primaryBlockerDist * 0.72), egoForwardSpeed * preset.CutLookaheadScale + 20), 30, 118)
 		or baseLook
 
 	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
@@ -3862,13 +3862,15 @@ local function executeNoHesiActuation(
 		rawAngle = 0
 	end
 
-	local speedSteerScale = math.clamp(520 / math.max(520, egoForwardSpeed), 0.78, 1)
-	local curveSteerBoost = 1 + math.clamp(curveStrength * 2.1, 0, 0.78)
+	local speedSteerScale = math.clamp(560 / math.max(560, egoForwardSpeed), 0.82, 1)
+	local curveSteerBoost = 1 + math.clamp(curveStrength * 2.35, 0, 0.88)
 	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * speedSteerScale * curveSteerBoost
 	local clampedAngle = math.clamp(rawAngle, -maxAngle, maxAngle)
 
 	-- Slew limiter berbasis dt agar respons cepat tetap halus dan konsisten antar-FPS.
-	local maxAngleStep = preset.SteerSlewRate * speedSteerScale * curveSteerBoost * dt
+	local steerError = math.abs(clampedAngle - smoothedSteerAngle)
+	local reactionBoost = 1 + math.clamp(steerError / 0.20, 0, 1.15)
+	local maxAngleStep = preset.SteerSlewRate * speedSteerScale * curveSteerBoost * reactionBoost * dt
 	smoothedSteerAngle += math.clamp(clampedAngle - smoothedSteerAngle, -maxAngleStep, maxAngleStep)
 
 	local desiredFlatFwd = rotateVecY(seatFwd, smoothedSteerAngle).Unit
@@ -3885,11 +3887,11 @@ local function executeNoHesiActuation(
 	local seatToRootRot = seat.CFrame.Rotation:Inverse() * root.CFrame.Rotation
 	local desiredRootRot = desiredSeatRot * seatToRootRot
 
-	local dynamicResp = preset.AlignResp * (1 + math.clamp(curveStrength * 0.85, 0, 0.45))
+	local dynamicResp = preset.AlignResp * (1 + math.clamp(curveStrength * 1.05, 0, 0.58))
 	local align = ensureActuator(root, dynamicResp)
 	align.MaxTorque = math.max(2.2e7, root.AssemblyMass * 42000)
 	local kinematicCap = math.max(5.2, (math.max(0, egoForwardSpeed) / 12) * 0.90)
-	local yawCap = preset.MaxYawRate * math.clamp(520 / math.max(520, egoForwardSpeed), 0.80, 1) * (1 + math.clamp(curveStrength * 1.35, 0, 0.50))
+	local yawCap = preset.MaxYawRate * math.clamp(560 / math.max(560, egoForwardSpeed), 0.84, 1) * (1 + math.clamp(curveStrength * 1.50, 0, 0.58))
 	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
 	align.CFrame = desiredRootRot
 
