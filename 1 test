@@ -31,29 +31,29 @@ type LidarBeamSpec = {
 
 local SurroundLidarSpecs: { LidarBeamSpec } = {
 	-- 7 Sinar Depan Rapat (Jarak Jauh 210st)
-	{ angleDeg = 0, maxRange = 210, sector = "FRONT" },
-	{ angleDeg = -8, maxRange = 210, sector = "FRONT" },
-	{ angleDeg = 8, maxRange = 210, sector = "FRONT" },
-	{ angleDeg = -16, maxRange = 200, sector = "FRONT" },
-	{ angleDeg = 16, maxRange = 200, sector = "FRONT" },
-	{ angleDeg = -24, maxRange = 185, sector = "FRONT" },
-	{ angleDeg = 24, maxRange = 185, sector = "FRONT" },
+	{ angleDeg = 0, maxRange = 360, sector = "FRONT" },
+	{ angleDeg = -8, maxRange = 350, sector = "FRONT" },
+	{ angleDeg = 8, maxRange = 350, sector = "FRONT" },
+	{ angleDeg = -16, maxRange = 330, sector = "FRONT" },
+	{ angleDeg = 16, maxRange = 330, sector = "FRONT" },
+	{ angleDeg = -24, maxRange = 300, sector = "FRONT" },
+	{ angleDeg = 24, maxRange = 300, sector = "FRONT" },
 	-- 4 Sinar Serong Depan (Deteksi Potongan Diagonal)
-	{ angleDeg = -42, maxRange = 95, sector = "FRONT_L" },
-	{ angleDeg = 42, maxRange = 95, sector = "FRONT_R" },
-	{ angleDeg = -64, maxRange = 72, sector = "FRONT_L" },
-	{ angleDeg = 64, maxRange = 72, sector = "FRONT_R" },
+	{ angleDeg = -42, maxRange = 190, sector = "FRONT_L" },
+	{ angleDeg = 42, maxRange = 190, sector = "FRONT_R" },
+	{ angleDeg = -64, maxRange = 145, sector = "FRONT_L" },
+	{ angleDeg = 64, maxRange = 145, sector = "FRONT_R" },
 	-- 4 Sinar Samping / Blindspot Kiri-Kanan
-	{ angleDeg = -90, maxRange = 56, sector = "SIDE_L" },
-	{ angleDeg = 90, maxRange = 56, sector = "SIDE_R" },
-	{ angleDeg = -116, maxRange = 58, sector = "SIDE_L" },
-	{ angleDeg = 116, maxRange = 58, sector = "SIDE_R" },
+	{ angleDeg = -90, maxRange = 120, sector = "SIDE_L" },
+	{ angleDeg = 90, maxRange = 120, sector = "SIDE_R" },
+	{ angleDeg = -116, maxRange = 115, sector = "SIDE_L" },
+	{ angleDeg = 116, maxRange = 115, sector = "SIDE_R" },
 	-- 5 Sinar Belakang (Deteksi Mobil Player/NPC dari Belakang)
-	{ angleDeg = -140, maxRange = 64, sector = "REAR" },
-	{ angleDeg = 140, maxRange = 64, sector = "REAR" },
-	{ angleDeg = -162, maxRange = 68, sector = "REAR" },
-	{ angleDeg = 162, maxRange = 68, sector = "REAR" },
-	{ angleDeg = 180, maxRange = 72, sector = "REAR" },
+	{ angleDeg = -140, maxRange = 125, sector = "REAR" },
+	{ angleDeg = 140, maxRange = 125, sector = "REAR" },
+	{ angleDeg = -162, maxRange = 135, sector = "REAR" },
+	{ angleDeg = 162, maxRange = 135, sector = "REAR" },
+	{ angleDeg = 180, maxRange = 145, sector = "REAR" },
 }
 
 local Config = {
@@ -69,7 +69,7 @@ local Config = {
 
 	LaneFractions = { 0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.92 },
 	RoadScanDistances = { 16, 38, 64, 94, 128 },
-	LidarMaxRange = 210,
+	LidarMaxRange = 360,
 
 	DefaultCarW = 7.0,
 	DefaultCarL = 16.0,
@@ -641,7 +641,7 @@ canvasTag.Parent = radarCanvas
 
 -- Cincin Jarak 360° di sekitar mobil pada HUD Radar 2D
 local radarRingOuter = Instance.new("Frame")
-radarRingOuter.Size = UDim2.fromOffset(116, 116)
+radarRingOuter.Size = UDim2.fromOffset(160, 160)
 radarRingOuter.AnchorPoint = Vector2.new(0.5, 0.5)
 radarRingOuter.Position = UDim2.fromScale(0.5, 0.68)
 radarRingOuter.BackgroundTransparency = 1
@@ -654,7 +654,7 @@ local ringOuterStroke = addStroke(radarRingOuter, Color3.fromRGB(45, 95, 125), 1
 ringOuterStroke.Transparency = 0.45
 
 local radarRingInner = Instance.new("Frame")
-radarRingInner.Size = UDim2.fromOffset(58, 58)
+radarRingInner.Size = UDim2.fromOffset(76, 76)
 radarRingInner.AnchorPoint = Vector2.new(0.5, 0.5)
 radarRingInner.Position = UDim2.fromScale(0.5, 0.68)
 radarRingInner.BackgroundTransparency = 1
@@ -1593,9 +1593,9 @@ local function refreshVehicleRegistry(egoPos: Vector3, refFwd: Vector3, egoModel
 	end
 	overlap.FilterDescendantsInstances = excl
 
-	local boxCenter = egoPos + refFwd * 105 + Vector3.new(0, 4, 0)
+	local boxCenter = egoPos + refFwd * 220 + Vector3.new(0, 4, 0)
 	local boxCF = CFrame.lookAt(boxCenter, boxCenter + refFwd)
-	local parts = Workspace:GetPartBoundsInBox(boxCF, Vector3.new(135, 22, 380), overlap)
+	local parts = Workspace:GetPartBoundsInBox(boxCF, Vector3.new(220, 26, 660), overlap)
 	for _, part in ipairs(parts) do
 		if part:IsA("VehicleSeat") or part.AssemblyLinearVelocity.Magnitude > 1.5 or not part.Anchored then
 			local mdl = findTopVehicleModel(part)
@@ -1664,7 +1664,7 @@ local function updateVehicleTrackers(
 			local dLat = rel:Dot(roadRight)
 
 			-- Cakupan 360°: dari -85st di belakang sampai lookahead+90st di depan
-			if dLong > -85 and dLong < lookahead + 90 and math.abs(dLat) < 88 then
+			if dLong > -125 and dLong < lookahead + 180 and math.abs(dLat) < 135 then
 				local prim = mdl.PrimaryPart or mdl:FindFirstChildWhichIsA("BasePart", true)
 				local physVel = prim and prim.AssemblyLinearVelocity or Vector3.zero
 				local dt = now - tr.lastUpdate
@@ -2978,7 +2978,7 @@ local function renderSurroundRadarAndWallInstant(egoPos: Vector3, seatFwd: Vecto
 
 	-- 2. Cincin Halo Radar 360° 3D Mengelilingi Bodi Mobil di Jalan
 	if Config.Visual3D then
-		local ringR = math.max(egoW, egoL) * 0.64
+		local ringR = math.max(egoW, egoL) * 1.55
 		local stepRad = (math.pi * 2) / RING_SEGMENTS
 		local segArcLen = (2 * math.pi * ringR) / RING_SEGMENTS + 0.25
 		local ringY = nearGroundY + 0.36
@@ -3147,8 +3147,8 @@ local function isCutPathSafe(
 	passMargin: number,
 	ignoreModel: Model?
 ): (boolean, number)
-	local cutDist = math.clamp(egoSpeed * 0.62, 48, 180)
-	local horizon = math.clamp(egoSpeed * 2.05, 220, 430)
+	local cutDist = math.clamp(egoSpeed * 0.72, 65, 230)
+	local horizon = math.clamp(egoSpeed * 2.45, 260, 620)
 	local egoFrac = getCurrentEgoFrac()
 	local minClearDist = horizon
 
@@ -3435,11 +3435,11 @@ local function planNoHesiLidarCutUp(
 	local now = os.clock()
 	local evalSpeed = math.max(egoForwardSpeed, 35)
 	local egoFrac = getCurrentEgoFrac()
-	local actionZoneDist = math.clamp(evalSpeed * preset.ActionZoneTime, preset.ActionZoneMin, preset.ActionZoneMax)
+	local actionZoneDist = math.clamp(evalSpeed * (preset.ActionZoneTime + 0.25), preset.ActionZoneMin, math.max(preset.ActionZoneMax, 500))
 
 	-- 1. Kepadatan Tol di 3 Lajur Utama
 	local carsSameWay = 0
-	local sZone = math.clamp(evalSpeed * 2.25, 140, 420)
+	local sZone = math.clamp(evalSpeed * 2.65, 180, 560)
 	local lMid, rMid = sampleCarriagewayAt(45)
 	local roadW = math.clamp(rMid - lMid, 20, Config.MaxCarriagewayWidth)
 	for _, tr in ipairs(activeTargets) do
@@ -3847,7 +3847,7 @@ local function executeNoHesiActuation(
 		rawAngle = 0
 	end
 
-	local speedSteerScale = math.clamp(390 / math.max(390, egoForwardSpeed), 0.72, 1)
+	local speedSteerScale = math.clamp(460 / math.max(460, egoForwardSpeed), 0.86, 1)
 	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * speedSteerScale
 	local clampedAngle = math.clamp(rawAngle, -maxAngle, maxAngle)
 
@@ -3871,7 +3871,7 @@ local function executeNoHesiActuation(
 	local align = ensureActuator(root, preset.AlignResp)
 	align.MaxTorque = math.max(1.8e7, root.AssemblyMass * 34000)
 	local kinematicCap = (math.max(0, egoForwardSpeed) / 12) * 0.65
-	local yawCap = preset.MaxYawRate * math.clamp(390 / math.max(390, egoForwardSpeed), 0.76, 1)
+	local yawCap = preset.MaxYawRate * math.clamp(460 / math.max(460, egoForwardSpeed), 0.84, 1)
 	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
 	align.CFrame = desiredRootRot
 
@@ -4295,7 +4295,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 	local horizVel = Vector3.new(curVel.X, 0, curVel.Z)
 	local egoSpeedAlongRoad = horizVel:Dot(roadFwd)
 	local egoForwardSpeed = (egoSpeedAlongRoad >= -1) and horizVel.Magnitude or 0
-	local lookahead = math.clamp(math.max(egoForwardSpeed, 45) * 2.4, 180, 340)
+	local lookahead = math.clamp(math.max(egoForwardSpeed, 45) * 2.9, 220, 520)
 
 	registryAccum += dt
 	if registryAccum >= 0.12 then
