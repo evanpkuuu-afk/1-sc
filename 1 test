@@ -3288,9 +3288,10 @@ local function planSideBySideFarm(
 	local bestScore = math.huge
 	for _, tr in ipairs(activeTargets) do
 		if tr.model.Parent and not tr.isPlayer and not tr.isOncoming and not isPoliceTracked(tr)
-			and tr.dLong > -28 and tr.dLong < 180 and math.abs(tr.vLong) > 8 then
+			and tr.dLong > 12 and tr.dLong < 220 and math.abs(tr.vLong) > 8 then
+			-- Prioritaskan NPC di depan; jangan mengejar target yang sudah terlewati.
 			local speedDiff = math.abs(egoForwardSpeed - tr.vLong)
-			local score = math.abs(tr.dLong) + speedDiff * 0.18 + math.abs(tr.dLat) * 0.08
+			local score = tr.dLong + speedDiff * 0.10 + math.abs(tr.dLat) * 0.06
 			if score < bestScore then
 				bestScore = score
 				best = tr
@@ -3326,9 +3327,16 @@ local function planSideBySideFarm(
 	-- Periksa kendaraan lain di koridor samping yang akan ditempati.
 	local function sideIsClear(candidateX: number): boolean
 		for _, other in ipairs(activeTargets) do
-			if other.model ~= npc.model and not other.isOncoming then
-				local longOverlap = math.abs(other.dLong - npc.dLong) < ((other.length + npc.length) * 0.5 + 5.0)
-				local lateralOverlap = math.abs(other.dLat - candidateX) < ((other.width + egoW) * 0.5 + 1.8)
+			if other.model ~= npc.model then
+				-- Prediksi posisi saat mobil tiba di koridor samping, termasuk kendaraan lawan arah.
+				local closingSpeed = other.isOncoming
+					and math.max(35, egoForwardSpeed + math.abs(other.vLong))
+					or math.max(22, egoForwardSpeed - other.vLong)
+				local tMeet = math.clamp(math.max(0, other.dLong - npc.dLong) / closingSpeed, 0, 2.2)
+				local futureLong = other.dLong - closingSpeed * tMeet - npc.dLong
+				local futureLat = other.dLat + other.vLat * tMeet
+				local longOverlap = math.abs(futureLong) < ((other.length + npc.length) * 0.5 + 12.0)
+				local lateralOverlap = math.abs(futureLat - candidateX) < ((other.width + egoW) * 0.5 + (other.isOncoming and 5.0 or 2.8))
 				if longOverlap and lateralOverlap then
 					return false
 				end
@@ -3356,21 +3364,40 @@ local function planSideBySideFarm(
 			primaryIsCutting = false
 			primaryIsBlocked = true
 			primaryTargetFrac = getCurrentEgoFrac()
-			return primaryTargetFrac, 1.0, "SIDE FARM: SISI PENUH / GAS POLL"
+			local closingSpeed = math.max(25, egoForwardSpeed - npc.vLong)
+			local ttc = math.max(0, npc.dLong - (egoL + npc.length) * 0.5) / closingSpeed
+			local safeThrottle = (ttc < 0.55) and -0.35 or ((ttc < 1.0) and 0.25 or 0.75)
+			return primaryTargetFrac, safeThrottle, "SIDE FARM: SISI PENUH / ANTISIPASI"
 		end
 	end
 	sideFarmSide = side
 
 	local desiredX = (side == -1) and leftX or rightX
 	desiredX = math.clamp(desiredX, roadL + roadPad, roadR - roadPad)
-	local targetDist = math.clamp(npc.dLong, 24, 92)
+	-- Semakin cepat mobil, semakin jauh titik masuk ke sisi NPC agar setir tidak mendadak.
+	local targetDist = math.clamp(math.max(npc.dLong, egoForwardSpeed * 0.30), 32, 138)
 	local candidateFrac = worldXToFrac(desiredX, targetDist, egoW)
-	local pathSafe = isCutPathSafe(candidateFrac, egoForwardSpeed, egoW, egoL, 3.0, npc.model)
+	local pathSafe = isCutPathSafe(candidateFrac, egoForwardSpeed, egoW, egoL, 3.4, npc.model)
 	if not pathSafe then
-		speedTargetOverride = getConfiguredTargetSpeed()
-		primaryIsCutting = false
-		primaryIsBlocked = true
-		return getCurrentEgoFrac(), 1.0, "SIDE FARM: JALUR BELUM AMAN / GAS POLL"
+		-- Coba sisi sebaliknya sebelum menyerah; jangan tetap gas penuh ke jalur yang terhalang.
+		local altSide = -side
+		local altX = (altSide == -1) and leftX or rightX
+		local altFits = (altSide == -1) and leftFits or rightFits
+		local altFrac = worldXToFrac(math.clamp(altX, roadL + roadPad, roadR - roadPad), targetDist, egoW)
+		if altFits and isCutPathSafe(altFrac, egoForwardSpeed, egoW, egoL, 3.4, npc.model) then
+			side = altSide
+			sideFarmSide = altSide
+			desiredX = altX
+			candidateFrac = altFrac
+		else
+			speedTargetOverride = nil
+			primaryIsCutting = false
+			primaryIsBlocked = true
+			local closingSpeed = math.max(25, egoForwardSpeed - npc.vLong)
+			local ttc = math.max(0, npc.dLong - (egoL + npc.length) * 0.5) / closingSpeed
+			local safeThrottle = (ttc < 0.55) and -0.35 or ((ttc < 1.0) and 0.25 or 0.75)
+			return getCurrentEgoFrac(), safeThrottle, "SIDE FARM: HINDARI DULU / JALUR TERTUTUP"
+		end
 	end
 	primaryTargetFrac = candidateFrac
 	committedTargetFrac = primaryTargetFrac
