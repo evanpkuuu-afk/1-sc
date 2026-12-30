@@ -1,7 +1,7 @@
 --!strict
 --[[
 	========================================================================
-	TESLA FSD HIGHWAY AI v15.5 — FLASH GODMODE STEERING + 360° RADAR
+	TESLA FSD HIGHWAY AI v15.6 — FLASH GODMODE STEERING + 360° RADAR
 	- 20-Beam 360° Surround LiDAR + 3D Halo Ring Mengelilingi Mobil (60 Hz)
 	- Strict Nearest-First Blocker Lock + Auto-Preempt (Anti Lompat Mobil!)
 	- Curve-Compensated Lane Check + Bumper-to-Bumper Distance + Physical Ray
@@ -593,7 +593,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -46, 1, 0)
 titleLbl.Position = UDim2.fromOffset(12, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "TESLA FSD v15.5 // FLASH GODMODE STEERING + NO-HESI"
+titleLbl.Text = "TESLA FSD v15.6 // FLASH GODMODE STEERING + NO-HESI"
 titleLbl.TextColor3 = Color3.fromRGB(95, 225, 255)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
@@ -1548,7 +1548,7 @@ local function isPoliceVehicle(mdl: Model): boolean
 end
 
 local function registerVehicleInstant(mdl: Model, isPlayer: boolean, label: string, egoModel: Model?)
-	if mdl == egoModel or cachedVehicleSeen[mdl] or not mdl.Parent or isOccupiedByOtherPlayer(mdl) then
+	if mdl == egoModel or cachedVehicleSeen[mdl] or not mdl.Parent then
 		return
 	end
 	if isPoliceVehicle(mdl) and not string.find(string.upper(label), "POLICE", 1, true) then
@@ -1593,7 +1593,21 @@ local function refreshVehicleRegistry(egoPos: Vector3, refFwd: Vector3, egoModel
 	cachedVehicleModels = list
 	cachedVehicleSeen = seen
 
-	-- Mobil yang sedang dikendarai player lain sengaja dikecualikan dari radar.
+	-- Mobil player lain ikut masuk registry agar radar mobil lokal dapat mendeteksi mereka.
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= localPlayer and plr.Character then
+			local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.SeatPart then
+				local playerCar = findTopVehicleModel(hum.SeatPart)
+				if playerCar and playerCar ~= egoModel then
+					local okCar = isLikelyVehicleModel(playerCar, egoModel)
+					if okCar then
+						registerVehicleInstant(playerCar, true, plr.Name, egoModel)
+					end
+				end
+			end
+		end
+	end
 
 	-- 2. Pemindaian Rekursif Folder Traffic / Vehicles / Cars (menangkap subfolder lajur!)
 	for _, child in ipairs(Workspace:GetChildren()) do
@@ -1618,17 +1632,6 @@ local function refreshVehicleRegistry(egoPos: Vector3, refFwd: Vector3, egoModel
 	end
 	if localPlayer.Character then
 		table.insert(excl, localPlayer.Character)
-	end
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= localPlayer and plr.Character then
-			local hum = plr.Character:FindFirstChildOfClass("Humanoid")
-			if hum and hum.SeatPart then
-				local playerCar = findTopVehicleModel(hum.SeatPart)
-				if playerCar then
-					table.insert(excl, playerCar)
-				end
-			end
-		end
 	end
 	overlap.FilterDescendantsInstances = excl
 
@@ -1851,17 +1854,6 @@ local function updateSurroundLidar360(egoPos: Vector3, seatFwd: Vector3, egoW: n
 	end
 	if localPlayer.Character then
 		table.insert(physExcl, localPlayer.Character)
-	end
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= localPlayer and plr.Character then
-			local hum = plr.Character:FindFirstChildOfClass("Humanoid")
-			if hum and hum.SeatPart then
-				local playerCar = findTopVehicleModel(hum.SeatPart)
-				if playerCar then
-					table.insert(physExcl, playerCar)
-				end
-			end
-		end
 	end
 	physParams.FilterDescendantsInstances = physExcl
 
@@ -4181,19 +4173,26 @@ local function updateVisuals(egoPos: Vector3, egoForwardSpeed: number, egoW: num
 
             -- Visual warning fan: 10 studs ke belakang NPC, melebar ke kiri/kanan.
             local rays = npcRearRadarLines[used3D]
-            local npcCF = tr.model:GetPivot()
-            local npcFwd = Vector3.new(npcCF.LookVector.X, 0, npcCF.LookVector.Z)
-            if npcFwd.Magnitude < 0.01 then npcFwd = roadFwd else npcFwd = npcFwd.Unit end
-            local npcRight = npcFwd:Cross(Vector3.yAxis).Unit
-            local rear = tr.pos - npcFwd * (tr.length * 0.5 + 0.25) + Vector3.new(0, 1.0, 0)
-            local rearCenter = rear - npcFwd * 10
-            local rearLeft = rear - npcFwd * 8 - npcRight * 5
-            local rearRight = rear - npcFwd * 8 + npcRight * 5
-            local rayColor = (tr.threat == "HAZARD" or tr.threat == "OVERTAKE") and Color3.fromRGB(255, 65, 65)
-                or Color3.fromRGB(255, 190, 55)
-            setNpcRadarLine(rays.a, rear, rearCenter, rayColor)
-            setNpcRadarLine(rays.b, rear, rearLeft, rayColor)
-            setNpcRadarLine(rays.c, rear, rearRight, rayColor)
+            if tr.isPlayer then
+                -- Jangan tampilkan radar belakang milik mobil player lain.
+                rays.a.Transparency = 1
+                rays.b.Transparency = 1
+                rays.c.Transparency = 1
+            else
+                local npcCF = tr.model:GetPivot()
+                local npcFwd = Vector3.new(npcCF.LookVector.X, 0, npcCF.LookVector.Z)
+                if npcFwd.Magnitude < 0.01 then npcFwd = roadFwd else npcFwd = npcFwd.Unit end
+                local npcRight = npcFwd:Cross(Vector3.yAxis).Unit
+                local rear = tr.pos - npcFwd * (tr.length * 0.5 + 0.25) + Vector3.new(0, 1.0, 0)
+                local rearCenter = rear - npcFwd * 10
+                local rearLeft = rear - npcFwd * 8 - npcRight * 5
+                local rearRight = rear - npcFwd * 8 + npcRight * 5
+                local rayColor = (tr.threat == "HAZARD" or tr.threat == "OVERTAKE") and Color3.fromRGB(255, 65, 65)
+                    or Color3.fromRGB(255, 190, 55)
+                setNpcRadarLine(rays.a, rear, rearCenter, rayColor)
+                setNpcRadarLine(rays.b, rear, rearLeft, rayColor)
+                setNpcRadarLine(rays.c, rear, rearRight, rayColor)
+            end
 
 			wt.highlight.Adornee = tr.model
 			wt.highlight.FillColor = col
