@@ -30,18 +30,14 @@ type LidarBeamSpec = {
 }
 
 local SurroundLidarSpecs: { LidarBeamSpec } = {
-	-- Radar depan rapat: 13 garis pemindai hingga 460 studs.
-	{ angleDeg = 0, maxRange = 460, sector = "FRONT" },
-	{ angleDeg = -4, maxRange = 460, sector = "FRONT" },
-	{ angleDeg = 4, maxRange = 460, sector = "FRONT" },
-	{ angleDeg = -8, maxRange = 450, sector = "FRONT" },
-	{ angleDeg = 8, maxRange = 450, sector = "FRONT" },
-	{ angleDeg = -12, maxRange = 440, sector = "FRONT" },
-	{ angleDeg = 12, maxRange = 440, sector = "FRONT" },
-	{ angleDeg = -16, maxRange = 420, sector = "FRONT" },
-	{ angleDeg = 16, maxRange = 420, sector = "FRONT" },
-	{ angleDeg = -24, maxRange = 390, sector = "FRONT" },
-	{ angleDeg = 24, maxRange = 390, sector = "FRONT" },
+	-- 7 Sinar Depan Rapat (Jarak Jauh 210st)
+	{ angleDeg = 0, maxRange = 210, sector = "FRONT" },
+	{ angleDeg = -8, maxRange = 210, sector = "FRONT" },
+	{ angleDeg = 8, maxRange = 210, sector = "FRONT" },
+	{ angleDeg = -16, maxRange = 200, sector = "FRONT" },
+	{ angleDeg = 16, maxRange = 200, sector = "FRONT" },
+	{ angleDeg = -24, maxRange = 185, sector = "FRONT" },
+	{ angleDeg = 24, maxRange = 185, sector = "FRONT" },
 	-- 4 Sinar Serong Depan (Deteksi Potongan Diagonal)
 	{ angleDeg = -42, maxRange = 95, sector = "FRONT_L" },
 	{ angleDeg = 42, maxRange = 95, sector = "FRONT_R" },
@@ -73,7 +69,7 @@ local Config = {
 
 	LaneFractions = { 0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.92 },
 	RoadScanDistances = { 16, 38, 64, 94, 128 },
-	LidarMaxRange = 460,
+	LidarMaxRange = 210,
 
 	DefaultCarW = 7.0,
 	DefaultCarL = 16.0,
@@ -1074,13 +1070,6 @@ for i = 1, RING_SEGMENTS do
 	ringSegments3D[i] = makeVisualPart("FSD_Ring360_" .. i, Color3.fromRGB(50, 225, 255), Enum.Material.Neon)
 end
 
--- Busur radar lingkaran depan: visual zona sapuan 460 studs di depan mobil.
-local FRONT_ARC_SEGMENTS = 24
-local frontRadarArc3D: { Part } = {}
-for i = 1, FRONT_ARC_SEGMENTS do
-	frontRadarArc3D[i] = makeVisualPart("FSD_FrontRadarArc_" .. i, Color3.fromRGB(45, 205, 255), Enum.Material.Neon)
-end
-
 local pathSegments3D: { Part } = {}
 for i = 1, 8 do
 	pathSegments3D[i] = makeVisualPart("FSD_PathSeg_" .. i, Color3.fromRGB(0, 210, 255), Enum.Material.Neon)
@@ -1973,24 +1962,6 @@ local function updateSurroundLidar360(egoPos: Vector3, seatFwd: Vector3, egoW: n
 		elseif spec.sector == "REAR" then
 			if hitType == "NPC" and surfaceDist < rearMin then
 				rearMin = surfaceDist
-			end
-		end
-	end
-
-	-- Radar lingkaran depan: sapuan setengah lingkaran 460 studs, sudut depan +/- 68°.
-	-- Menggabungkan target yang mungkin berada di antara dua garis laser.
-	local frontCircleRadius = 460.0
-	local frontCircleHalfAngle = math.rad(68)
-	for _, tr in ipairs(activeTargets) do
-		if tr.dLong > 0 and not tr.isOncoming then
-			local radialDist = math.sqrt(tr.dLong * tr.dLong + tr.dLat * tr.dLat)
-			local angleFromFront = math.atan2(math.abs(tr.dLat), math.max(0.001, tr.dLong))
-			if radialDist <= frontCircleRadius and angleFromFront <= frontCircleHalfAngle then
-				local circleGap = math.max(0, tr.bumperGap)
-				if circleGap < frontMin then
-					frontMin = circleGap
-					frontHitMdl = tr.model
-				end
 			end
 		end
 	end
@@ -3050,37 +3021,6 @@ local function renderSurroundRadarAndWallInstant(egoPos: Vector3, seatFwd: Vecto
 		end
 	end
 
-	-- 2B. Busur radar lingkaran depan: garis arc menunjukkan jangkauan scan depan.
-	if Config.Visual3D then
-		local arcRadius = 460.0
-		local arcY = nearGroundY + 0.42
-		local arcSpan = math.rad(136)
-		local arcStep = arcSpan / FRONT_ARC_SEGMENTS
-		local arcColor = Color3.fromRGB(45, 205, 255)
-		if lidarFrontMinDist < 95 then
-			arcColor = Color3.fromRGB(255, 70, 75)
-		elseif lidarFrontMinDist < 190 then
-			arcColor = Color3.fromRGB(255, 190, 55)
-		end
-		for i = 1, FRONT_ARC_SEGMENTS do
-			local a0 = -arcSpan * 0.5 + (i - 1) * arcStep
-			local a1 = a0 + arcStep
-			local pA = egoPos + rotateVecY(seatFwd, a0) * arcRadius
-			local pB = egoPos + rotateVecY(seatFwd, a1) * arcRadius
-			pA = Vector3.new(pA.X, arcY, pA.Z)
-			pB = Vector3.new(pB.X, arcY, pB.Z)
-			local arcPart = frontRadarArc3D[i]
-			arcPart.Size = Vector3.new(0.22, 0.12, (pB - pA).Magnitude + 0.35)
-			arcPart.CFrame = CFrame.lookAt((pA + pB) * 0.5, pB)
-			arcPart.Color = arcColor
-			arcPart.Transparency = 0.48
-		end
-	else
-		for _, arcPart in ipairs(frontRadarArc3D) do
-			arcPart.Transparency = 1
-		end
-	end
-
 	-- 3. Tembok Virtual 3D + Radar Bar
 	if Config.Visual3D and wallState.active then
 		local wallWidth = math.max(5, wallState.wallRight - wallState.wallLeft)
@@ -3469,9 +3409,6 @@ local function planNoHesiLidarCutUp(
 	local evalSpeed = math.max(egoForwardSpeed, 35)
 	local egoFrac = getCurrentEgoFrac()
 	local actionZoneDist = math.clamp(evalSpeed * preset.ActionZoneTime, preset.ActionZoneMin, preset.ActionZoneMax)
-	-- Radar depan memicu evaluasi lebih awal; jarak mengikuti laju hingga 460 studs.
-	local frontReactionDist = math.clamp(evalSpeed * 2.65, 300, 460)
-	local effectiveActionZoneDist = math.max(actionZoneDist, frontReactionDist)
 
 	-- 1. Kepadatan Tol di 3 Lajur Utama
 	local carsSameWay = 0
@@ -3489,7 +3426,7 @@ local function planNoHesiLidarCutUp(
 	trafficDensity = math.clamp(carsSameWay / math.max(3, (roadW / 12.0) * (sZone / 42)), 0, 1)
 
 	-- 2. Cari STRICT NEAREST BLOCKER terlebih dahulu (ANTI LOMPAT MOBIL!)
-	local strictNearest = findStrictNearestBlocker(egoW, egoL, effectiveActionZoneDist, preset.PassMargin)
+	local strictNearest = findStrictNearestBlocker(egoW, egoL, actionZoneDist, preset.PassMargin)
 
 	-- 3. Evaluasi NPC yang sedang di-lock + AUTO-PREEMPT jika ada mobil yang LEBIH DEKAT!
 	local blocker: TrackedVehicle? = nil
@@ -3501,7 +3438,7 @@ local function planNoHesiLidarCutUp(
 					lockedBlockerModel = nil
 					lockedPassSide = 0
 					commitLockUntil = 0
-				elseif not isNpcClearedByWall(tr, egoL) and tr.bumperGap < (effectiveActionZoneDist + 35) then
+				elseif not isNpcClearedByWall(tr, egoL) and tr.bumperGap < (actionZoneDist + 55) then
 					blocker = tr
 				else
 					-- SUDAH LEWAT TEMBOK! Lepas kunci!
@@ -3884,15 +3821,10 @@ local function executeNoHesiActuation(
 	end
 
 	local speedSteerScale = math.clamp(390 / math.max(390, egoForwardSpeed), 0.72, 1)
-	-- Kausal trigger: saat jarak bumper ke NPC tinggal sekitar setengah panjang mobil,
-	-- jangan biarkan slew limiter kecepatan tinggi menunda awal belokan.
-	local wallContactTrigger = primaryIsCutting
-		and primaryBlockerDist <= math.max(12, cachedEgoL * 0.5 + 3)
-	local responseScale = wallContactTrigger and 1.0 or speedSteerScale
-	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * responseScale
+	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * speedSteerScale
 	local clampedAngle = math.clamp(rawAngle, -maxAngle, maxAngle)
 
-	local maxAngleStep = preset.SteerSlewRate * responseScale * (wallContactTrigger and 1.65 or 1.0) * dt
+	local maxAngleStep = preset.SteerSlewRate * speedSteerScale * dt
 	smoothedSteerAngle += math.clamp(clampedAngle - smoothedSteerAngle, -maxAngleStep, maxAngleStep)
 
 	local desiredFlatFwd = rotateVecY(seatFwd, smoothedSteerAngle).Unit
