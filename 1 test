@@ -1116,6 +1116,90 @@ npcWallLbl.Font = Enum.Font.GothamBold
 npcWallLbl.TextSize = 10
 npcWallLbl.Parent = npcWallBg
 
+-- Radar visual yang menempel pada SETIAP NPC (bukan hanya lingkaran di mobil player).
+-- Pool dibatasi agar tidak membuat instance baru setiap frame.
+local NPC_RADAR_COUNT = 12
+local NPC_RADAR_SEGMENTS = 12
+local npcRadarPool = {}
+for n = 1, NPC_RADAR_COUNT do
+    local group = { segments = {}, billboard = nil, label = nil }
+    for j = 1, NPC_RADAR_SEGMENTS do
+        local seg = makeVisualPart("FSD_NPC_Radar_" .. n .. "_" .. j, Color3.fromRGB(255, 190, 55), Enum.Material.Neon)
+        seg.Size = Vector3.new(0.28, 0.16, 1)
+        group.segments[j] = seg
+    end
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "FSD_NPC_Warning_" .. n
+    bb.Size = UDim2.fromOffset(150, 28)
+    bb.StudsOffset = Vector3.new(0, 5.0, 0)
+    bb.AlwaysOnTop = true
+    bb.MaxDistance = 360
+    bb.Enabled = false
+    bb.Parent = visualsFolder
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.fromScale(1, 1)
+    bg.BackgroundColor3 = Color3.fromRGB(15, 18, 25)
+    bg.BackgroundTransparency = 0.15
+    bg.BorderSizePixel = 0
+    bg.Parent = bb
+    addCorner(bg, 6)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -8, 1, 0)
+    label.Position = UDim2.fromOffset(4, 0)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 10
+    label.TextColor3 = Color3.fromRGB(255, 220, 110)
+    label.Text = "NPC TERDETEKSI"
+    label.Parent = bg
+    group.billboard = bb
+    group.label = label
+    npcRadarPool[n] = group
+end
+
+local function updateNpcRadarVisuals()
+    local ordered = table.clone(activeTargets)
+    table.sort(ordered, function(a, b)
+        local da = math.abs(a.dLong) + math.abs(a.dLat) * 0.35
+        local db = math.abs(b.dLong) + math.abs(b.dLat) * 0.35
+        return da < db
+    end)
+    for n, group in ipairs(npcRadarPool) do
+        local tr = ordered[n]
+        local visible = Config.Visual3D and Config.Enabled and tr ~= nil and tr.model ~= nil and tr.model.Parent ~= nil
+            and math.abs(tr.dLong) <= 340 and math.abs(tr.dLat) <= 100
+        group.billboard.Enabled = visible
+        if visible then
+            local model = tr.model
+            local primary = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+            group.billboard.Adornee = primary
+            local center = model:GetPivot().Position + Vector3.new(0, 0.9, 0)
+            local radius = math.clamp(math.max(tr.width, 6) * 0.5 + 3.2, 6, 12)
+            local col = (tr.threat == "HAZARD" or tr.threat == "OVERTAKE")
+                and Color3.fromRGB(255, 65, 65)
+                or (tr.isOncoming and Color3.fromRGB(255, 135, 55) or Color3.fromRGB(70, 220, 255))
+            group.label.TextColor3 = col
+            group.label.Text = (tr.threat == "HAZARD" or tr.threat == "OVERTAKE")
+                and string.format("AWAS NPC | %.0fst", math.max(0, tr.bumperGap))
+                or string.format("NPC | %.0fst", tr.dLong)
+            for j, seg in ipairs(group.segments) do
+                local a1 = (j - 1) * (2 * math.pi / NPC_RADAR_SEGMENTS)
+                local a2 = j * (2 * math.pi / NPC_RADAR_SEGMENTS)
+                local p1 = center + Vector3.new(math.cos(a1) * radius, 0, math.sin(a1) * radius)
+                local p2 = center + Vector3.new(math.cos(a2) * radius, 0, math.sin(a2) * radius)
+                local delta = p2 - p1
+                seg.Size = Vector3.new(0.24, 0.14, delta.Magnitude)
+                seg.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
+                seg.Color = col
+                seg.Transparency = 0.12
+            end
+        else
+            for _, seg in ipairs(group.segments) do seg.Transparency = 1 end
+            group.billboard.Adornee = nil
+        end
+    end
+end
+
 local function hideAll3DVisuals()
 	for _, wt in ipairs(worldTrackers) do
 		wt.highlight.Enabled = false
@@ -1141,6 +1225,11 @@ local function hideAll3DVisuals()
 	end
 	npcWall3D.Transparency = 1
 	npcWallBB.Enabled = false
+    for _, group in ipairs(npcRadarPool) do
+        group.billboard.Enabled = false
+        group.billboard.Adornee = nil
+        for _, seg in ipairs(group.segments) do seg.Transparency = 1 end
+    end
 end
 
 -- ========================================================================
@@ -3808,12 +3897,21 @@ local function executeNoHesiActuation(
 		or baseLook
 
 	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
-	local targetDirFlat = (roadFwd * lookDist + roadRight * targetLatOnRoad)
-	if targetDirFlat.Magnitude < 0.01 then
-		targetDirFlat = roadFwd
-	else
-		targetDirFlat = targetDirFlat.Unit
-	end
+    -- Arahkan hidung mobil mengikuti garis singgung kurva, bukan chord lurus
+    -- menuju satu titik. Ini membantu saat menyalip di tikungan.
+    local nearS = math.max(0, lookDist - 10)
+    local nearLat = sampleLaneX(targetFrac, nearS, egoW)
+    local laneSlope = (targetLatOnRoad - nearLat) / math.max(1, lookDist - nearS)
+    local roadSlope = roadA1 + 2 * roadA2 * lookDist
+    local tangent = (roadFwd + roadRight * (roadSlope + laneSlope)).Unit
+    local pointDir = (roadFwd * lookDist + roadRight * targetLatOnRoad)
+    if pointDir.Magnitude < 0.01 then
+        pointDir = tangent
+    else
+        pointDir = pointDir.Unit
+    end
+    local targetDirFlat = (pointDir * 0.62 + tangent * 0.38)
+    targetDirFlat = (targetDirFlat.Magnitude > 0.01) and targetDirFlat.Unit or tangent
 
 	local rawAngle = angleBetweenXZ(seatFwd, targetDirFlat)
 	if math.abs(rawAngle) < 0.006 then
@@ -3845,7 +3943,9 @@ local function executeNoHesiActuation(
 	align.MaxTorque = math.max(1.8e7, root.AssemblyMass * 34000)
 	local kinematicCap = (math.max(0, egoForwardSpeed) / 12) * 0.65
 	local yawCap = preset.MaxYawRate * math.clamp(390 / math.max(390, egoForwardSpeed), 0.76, 1)
-	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
+    local curveYawDemand = math.abs(egoForwardSpeed * roadCurvature)
+    local curveAwareCap = math.clamp(curveYawDemand * 1.35 + 0.65, yawCap, 9.0)
+    align.MaxAngularVelocity = math.max(0.25, math.min(math.max(yawCap, curveAwareCap), math.max(kinematicCap, curveAwareCap)))
 	align.CFrame = desiredRootRot
 
 	local activeSpeedTarget = speedTargetOverride or getConfiguredTargetSpeed()
@@ -4378,6 +4478,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 
 	-- 1. Update 360° Surround Radar & LiDAR (60 Hz + Physical Raycast Backup!)
 	updateSurroundLidar360(egoPos, seatFwd, cachedEgoW, cachedEgoL, carModel)
+    updateNpcRadarVisuals()
 
 	-- 2. Planner Strict Nearest-First + No-Hesi + Tembok Virtual
 	local manualSteer = Config.Enabled and getManualSteerInput() or 0
