@@ -1,7 +1,7 @@
 --!strict
 --[[
 	========================================================================
-	TESLA FSD HIGHWAY AI v15.6 — FLASH GODMODE STEERING + 360° RADAR
+	TESLA FSD HIGHWAY AI v15.7 — FLASH GODMODE STEERING + 360° RADAR
 	- 20-Beam 360° Surround LiDAR + 3D Halo Ring Mengelilingi Mobil (60 Hz)
 	- Strict Nearest-First Blocker Lock + Auto-Preempt (Anti Lompat Mobil!)
 	- Curve-Compensated Lane Check + Bumper-to-Bumper Distance + Physical Ray
@@ -79,6 +79,12 @@ local Config = {
 	FullSteerSpeed = 24,
 }
 
+-- State v15.7: anti-telat baca NPC + recovery tabrakan
+local Flash = {
+	lastSpeed = 0, recoverUntil = 0, recoverSide = 1, recoverSpeed = 0,
+	stuckTime = 0, brakeFloor = 40,
+}
+
 local StylePresets = {
 	CHILL = {
 		PassMargin = 4.2,
@@ -126,14 +132,14 @@ local StylePresets = {
 		ActionZoneMin = 180,
 		ActionZoneMax = 1000,
 		-- Respons cepat untuk NO_HESI: horizon lebih pendek agar target belok segera terbaca.
-		LookaheadScale = 0.235,
-		CutLookaheadScale = 0.195,
-		CruiseMaxAngle = 0.58,
-		CutMaxAngle = 0.78,
-		SteerSlewRate = 30.0,
-		AlignResp = 88,
-		MaxYawRate = 16.0,
-		LatVelocityAssist = 0.88,
+		LookaheadScale = 0.17,
+		CutLookaheadScale = 0.14,
+		CruiseMaxAngle = 0.70,
+		CutMaxAngle = 0.95,
+		SteerSlewRate = 90.0,
+		AlignResp = 200,
+		MaxYawRate = 30.0,
+		LatVelocityAssist = 1.0,
 		BrakeTTC = 1.10,
 		AccelRate = 260,
 		NoHesiFullGas = true,
@@ -593,7 +599,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -46, 1, 0)
 titleLbl.Position = UDim2.fromOffset(12, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "TESLA FSD v15.6 // FLASH GODMODE STEERING + NO-HESI"
+titleLbl.Text = "TESLA FSD v15.7 // FLASH GODMODE STEERING + NO-HESI"
 titleLbl.TextColor3 = Color3.fromRGB(95, 225, 255)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
@@ -1196,6 +1202,8 @@ local function cleanupActuator()
 	end
 	attachedRoot = nil
 	smoothedSteerAngle = 0
+	Flash.lastSpeed = 0
+	Flash.recoverUntil = 0
 end
 
 local function ensureActuator(root: BasePart, resp: number): AlignOrientation
@@ -1562,6 +1570,19 @@ local function registerVehicleInstant(mdl: Model, isPlayer: boolean, label: stri
 	})
 end
 
+do
+	local tf = Workspace:FindFirstChild("TrafficFolder")
+	if tf then
+		tf.ChildAdded:Connect(function(m)
+			task.defer(function()
+				if m:IsA("Model") and isLikelyVehicleModel(m, cachedEgoModel) then
+					registerVehicleInstant(m, false, m.Name, cachedEgoModel)
+				end
+			end)
+		end)
+	end
+end
+
 local function collectModelsFromContainer(container: Instance, egoModel: Model?, depth: number)
 	if depth > 3 then
 		return
@@ -1710,10 +1731,14 @@ local function updateVehicleTrackers(
 				local prim = mdl.PrimaryPart or mdl:FindFirstChildWhichIsA("BasePart", true)
 				local physVel = prim and prim.AssemblyLinearVelocity or Vector3.zero
 				local dt = now - tr.lastUpdate
-				if dt > 0.008 then
+				local moved = (pos - tr.pos).Magnitude
+				if moved > 60 + tr.vel.Magnitude * dt * 2 then
+					-- Model NPC dipakai ulang (pindah tempat): buang data lama
+					tr.pos, tr.vel, tr.acc, tr.lastUpdate = pos, physVel, Vector3.zero, now
+				elseif dt > 0.008 and (moved > 0.01 or physVel.Magnitude > 1.5 or dt > 0.15) then
 					local derivedVel = (pos - tr.pos) / dt
 					local rawVel = (physVel.Magnitude > 1.5) and physVel or derivedVel
-					local newVel = tr.vel:Lerp(rawVel, 0.48)
+					local newVel = tr.vel:Lerp(rawVel, 0.7)
 					local rawAcc = (newVel - tr.vel) / dt
 					tr.acc = tr.acc:Lerp(
 						Vector3.new(math.clamp(rawAcc.X, -40, 40), 0, math.clamp(rawAcc.Z, -40, 40)),
@@ -3132,15 +3157,18 @@ local function findStrictNearestBlocker(
 		if not isPoliceBehindEgo(tr) and not tr.isOncoming and not isNpcClearedByWall(tr, egoL) and tr.bumperGap <= actionZoneDist then
 			local sCheck = math.max(0, tr.dLong)
 			local lC, rC = sampleCarriagewayAt(sCheck)
-			if tr.dLat >= (lC - 2.5) and tr.dLat <= (rC + 2.5) then
-				local blockHalfW = (egoW * 0.5) + (tr.width * 0.5) + (passMargin * 0.56)
-				local inMyCurvedLane = (math.abs(tr.latFromMyLane) < blockHalfW)
-				local hitByFrontLidar = (tr.model == lidarFrontHitModel and lidarFrontMinDist <= actionZoneDist)
+			local blockHalfW = (egoW * 0.5) + (tr.width * 0.5) + (passMargin * 0.56)
+			local inMyCurvedLane = (math.abs(tr.latFromMyLane) < blockHalfW)
+			local hitByFrontLidar = (tr.model == lidarFrontHitModel and lidarFrontMinDist <= actionZoneDist)
+			-- Lurus di depan moncong (jarak dekat), walau estimasi tepi jalan meleset
+			local straightAhead = tr.bumperGap > -4 and tr.ttc < 0.9 and math.abs(tr.dLat) < blockHalfW
+			-- NPC yang sedang pindah masuk ke lajur kita
+			local cuttingIn = tr.ttc < 2.5 and math.abs(tr.latFromMyLane + tr.vLat * math.min(tr.ttc, 1.5)) < blockHalfW
+			local onRoad = tr.dLat >= (lC - 2.5) and tr.dLat <= (rC + 2.5)
 
-				if (inMyCurvedLane or hitByFrontLidar) and tr.bumperGap < bestGap then
-					bestGap = tr.bumperGap
-					bestBlocker = tr
-				end
+			if (straightAhead or hitByFrontLidar or (onRoad and (inMyCurvedLane or cuttingIn))) and tr.bumperGap < bestGap then
+				bestGap = tr.bumperGap
+				bestBlocker = tr
 			end
 		end
 	end
@@ -3732,8 +3760,13 @@ local function planNoHesiLidarCutUp(
 		nextAdvisorFrac = egoFrac
 		nextAdvisorText = "3 LAJUR PENUH!"
 		nextAdvisorState = "BLOCKED"
-		local brakeCmd = (blocker.ttc < preset.BrakeTTC or blocker.bumperGap < 32) and -0.95 or -0.42
-		return egoFrac, brakeCmd, "TERBLOKIR (REM)"
+		local closing = math.max(0, egoForwardSpeed - blocker.vLong)
+		local needDist = (closing * closing) / 1800 + 18
+		if blocker.bumperGap > needDist * 1.5 then
+			return egoFrac, 1.0, "PADAT: GAS SAMBIL CARI CELAH"
+		end
+		Flash.brakeFloor = math.max(40, blocker.vLong - ((blocker.bumperGap < 6) and 15 or 3))
+		return egoFrac, -1.0, "TERBLOKIR (REM, IKUTI NPC)"
 	end
 
 	lockedBlockerModel = blocker.model
@@ -3829,6 +3862,26 @@ local function executeNoHesiActuation(
 		return
 	end
 
+	local now = os.clock()
+	-- Nyangkut: hampir diam, ATAU nempel di belakang NPC dan jauh di bawah target
+	local glued = lidarFrontMinDist < 8 and egoForwardSpeed < Config.TargetSpeed * 0.5
+	Flash.stuckTime = (throttleCmd >= 0 and (egoForwardSpeed < 15 or glued)) and (Flash.stuckTime + dt) or 0
+	local crashed = throttleCmd > 0 and Flash.lastSpeed > 60
+		and egoForwardSpeed < Flash.lastSpeed * 0.7 and (Flash.lastSpeed - egoForwardSpeed) > 35
+	if now >= Flash.recoverUntil and (crashed or Flash.stuckTime > 0.35) then
+		Flash.recoverUntil = now + 0.7
+		Flash.stuckTime = 0
+		Flash.recoverSpeed = Config.UnlimitedSpeed and math.max(Flash.lastSpeed, 200) or Config.TargetSpeed
+		-- Menghindar ke sisi yang lebih kosong
+		if math.abs(lidarLeftSideMin - lidarRightSideMin) > 3 then
+			Flash.recoverSide = (lidarLeftSideMin > lidarRightSideMin) and -1 or 1
+		else
+			Flash.recoverSide = (getCurrentEgoFrac() > 0.5) and -1 or 1
+		end
+	end
+	local recovering = now < Flash.recoverUntil
+	local recoverDir = (roadFwd + roadRight * Flash.recoverSide * 0.35).Unit
+
 	local speedGate = math.clamp(
 		(egoForwardSpeed - Config.MinSteerSpeed) / (Config.FullSteerSpeed - Config.MinSteerSpeed),
 		0,
@@ -3866,7 +3919,7 @@ local function executeNoHesiActuation(
 
 	-- Prediksi yaw: redam sedikit sesuai putaran aktual supaya respons tajam tidak memantul.
 	local yawRateNow = root.AssemblyAngularVelocity:Dot(smoothedRoadNormal)
-	local yawDampingTime = math.clamp(0.022 + egoForwardSpeed * 0.000030, 0.022, 0.050)
+	local yawDampingTime = math.clamp(0.011 + egoForwardSpeed * 0.000015, 0.011, 0.025)
 	local predictiveAngle = math.clamp(clampedAngle - yawRateNow * yawDampingTime, -maxAngle, maxAngle)
 
 	-- Slew limiter nonlinear: percepat saat error besar, perlambat dekat target.
@@ -3877,6 +3930,10 @@ local function executeNoHesiActuation(
 	smoothedSteerAngle += math.clamp(predictiveAngle - smoothedSteerAngle, -maxAngleStep, maxAngleStep)
 
 	local desiredFlatFwd = rotateVecY(seatFwd, smoothedSteerAngle).Unit
+	if recovering then
+		desiredFlatFwd = recoverDir
+		smoothedSteerAngle = 0
+	end
 
 	local rightVec = desiredFlatFwd:Cross(smoothedRoadNormal)
 	if rightVec.Magnitude < 0.001 then
@@ -3893,7 +3950,7 @@ local function executeNoHesiActuation(
 	local dynamicResp = preset.AlignResp * (1 + math.clamp(curveStrength * 1.25, 0, 0.72))
 	local align = ensureActuator(root, dynamicResp)
 	align.MaxTorque = math.max(2.2e7, root.AssemblyMass * 42000)
-	local kinematicCap = math.max(5.2, (math.max(0, egoForwardSpeed) / 12) * 0.90)
+	local kinematicCap = math.max(12, (math.max(0, egoForwardSpeed) / 12) * 0.90)
 	local yawCap = preset.MaxYawRate * math.clamp(620 / math.max(620, egoForwardSpeed), 0.86, 1) * (1 + math.clamp(curveStrength * 1.45, 0, 0.55))
 	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
 	align.CFrame = desiredRootRot
@@ -3903,7 +3960,7 @@ local function executeNoHesiActuation(
 	if throttleCmd > 0 then
 		nextSpeed = math.min(activeSpeedTarget, egoForwardSpeed + preset.AccelRate * throttleCmd * dt)
 	elseif throttleCmd < 0 then
-		nextSpeed = math.max(16, egoForwardSpeed + 150 * throttleCmd * dt)
+		nextSpeed = math.max(Flash.brakeFloor, egoForwardSpeed + 900 * throttleCmd * dt)
 	else
 		nextSpeed = (egoForwardSpeed > activeSpeedTarget)
 				and math.max(activeSpeedTarget, egoForwardSpeed - 16 * dt)
@@ -3918,9 +3975,20 @@ local function executeNoHesiActuation(
 	else
 		moveDir = desiredFlatFwd
 	end
+	if preset.LatVelocityAssist >= 1 then
+		moveDir = desiredFlatFwd -- arah laju langsung mengikuti setir (tanpa ngesot)
+	end
+	if recovering then
+		moveDir = recoverDir
+		nextSpeed = Flash.recoverSpeed
+		curVertY = math.min(curVertY, 5)
+		root.AssemblyAngularVelocity = Vector3.zero
+		throttleCmd = 1
+	end
+	Flash.lastSpeed = nextSpeed
 	local finalHoriz = moveDir * nextSpeed
 
-	if math.abs(curVertY) < 22 then
+	if recovering or math.abs(curVertY) < 22 then
 		root.AssemblyLinearVelocity = Vector3.new(finalHoriz.X, curVertY, finalHoriz.Z)
 	end
 
@@ -4338,7 +4406,7 @@ local function evaluatePredictiveCutup(
                     -- Prediksi NPC terhadap gerak ego; berlaku juga untuk mobil dari belakang.
                     local npcLong = tr.dLong + (tr.vLong - speed) * t
                     local npcLat = tr.dLat + tr.vLat * t
-                    local longClear = math.abs(npcLong - sDist) - (halfLongBase + tr.length * 0.5 + 5.0)
+                    local longClear = math.abs(npcLong) - (halfLongBase + tr.length * 0.5 + 5.0)
                     local latClear = math.abs(npcLat - egoLat) - (egoW * 0.5 + tr.width * 0.5 + 2.8)
                     if longClear < 0 and latClear < 0 then
                         return false, math.min(minClearance, math.max(0, tr.dLong))
@@ -4508,106 +4576,9 @@ RunService.Heartbeat:Connect(function(dt: number)
 	end
 end)
 
-refreshButtons()-- ========================================================================
--- 16. HIGH-SPEED PREDICTIVE SAFETY SUPERVISOR
--- Dynamic stopping distance + predicted 2D collision corridor.
--- Runs after the normal controller; does not assume a fixed TTC threshold.
--- ========================================================================
-local HSS = {
-    Braking = false,
-    SafeTime = 0,
-    LastReason = "",
-    -- Conservative game-physics estimate; tune only after observing actual braking.
-    DecelEstimate = 55,
-    ReactionTime = 0.22,
-    SafetyMargin = 22,
-}
+refreshButtons()
 
-local HSS_BIND_NAME = "TESLA_FSD_HIGH_SPEED_SAFETY_SUPERVISOR"
-RunService:BindToRenderStep(HSS_BIND_NAME, Enum.RenderPriority.Last.Value, function(dt: number)
-    if not Config.Enabled then
-        HSS.Braking = false
-        HSS.SafeTime = 0
-        return
-    end
-
-    local seat, _, root = getEgoVehicle()
-    if not seat or not root then
-        HSS.Braking = false
-        HSS.SafeTime = 0
-        return
-    end
-
-    local vel = root.AssemblyLinearVelocity
-    local egoLong = vel:Dot(roadFwd)
-    local egoLat = vel:Dot(roadRight)
-    local speed = math.max(0, egoLong)
-    local decel = math.max(18, HSS.DecelEstimate)
-    local reactionDist = speed * HSS.ReactionTime
-    local brakeDist = (speed * speed) / (2 * decel)
-    local stopDist = reactionDist + brakeDist + HSS.SafetyMargin
-
-    local danger = false
-    local dangerScore = math.huge
-    local dangerLabel = ""
-
-    for _, tr in ipairs(activeTargets) do
-        if tr.model and tr.model.Parent then
-            local gap = tr.bumperGap
-            local relLong = egoLong - tr.vLong
-            local relLat = tr.vLat - egoLat
-            local halfWidth = cachedEgoW * 0.5 + tr.width * 0.5 + 2.0
-
-            -- Predict time until longitudinal bumper overlap.
-            local tLong = math.huge
-            if gap <= 0 then
-                tLong = 0
-            elseif relLong > 0.5 then
-                tLong = gap / relLong
-            end
-
-            -- If closing is slow, still test whether current lane occupancy is unsafe.
-            local horizon = math.clamp(math.max(1.0, stopDist / math.max(speed, 1)), 1.0, 5.0)
-            local tCheck = (tLong < horizon) and tLong or horizon
-            local predictedNpcLat = tr.dLat + tr.vLat * tCheck
-            local egoTravel = math.max(0, speed * tCheck)
-            local pathU = math.clamp(egoTravel / math.clamp(speed * 0.72, 65, 260), 0, 1)
-            local pathBlend = pathU * pathU * pathU * (pathU * (pathU * 6 - 15) + 10)
-            local pathFrac = getCurrentEgoFrac() + (primaryTargetFrac - getCurrentEgoFrac()) * pathBlend
-            local predictedEgoLat = sampleLaneX(pathFrac, egoTravel, cachedEgoW)
-            local lateralOverlap = math.abs(predictedNpcLat - predictedEgoLat) <= halfWidth
-
-            -- Only vehicles ahead or already overlapping longitudinally are braking threats.
-            local longitudinalThreat = (gap > -cachedEgoL and (relLong > 0.5 or gap <= 0))
-            if longitudinalThreat and lateralOverlap then
-                local projectedGap = gap - math.max(0, relLong) * HSS.ReactionTime
-                local requiredGap = (speed * speed) / (2 * decel) + HSS.SafetyMargin
-                local imminent = (tLong <= 0.85) or (projectedGap <= requiredGap)
-                if imminent then
-                    local score = math.max(0, gap) / math.max(1, relLong)
-                    if score < dangerScore then
-                        danger = true
-                        dangerScore = score
-                        dangerLabel = tr.label or "Kendaraan"
-                    end
-                end
-            end
-        end
-    end
-
-    if danger then
-        HSS.Braking = true
-        HSS.SafeTime = 0
-        HSS.LastReason = dangerLabel
-        -- Emergency override after planner; negative throttle requests braking.
-        seat.ThrottleFloat = -1
-        syncAC6HudValues(-1, seat.SteerFloat)
-    elseif HSS.Braking then
-        HSS.SafeTime += dt
-        if HSS.SafeTime >= 0.45 then
-            HSS.Braking = false
-            HSS.SafeTime = 0
-            HSS.LastReason = ""
-        end
-    end
+-- Matikan supervisor rem versi lama kalau masih menempel dari eksekusi sebelumnya
+pcall(function()
+	RunService:UnbindFromRenderStep("TESLA_FSD_HIGH_SPEED_SAFETY_SUPERVISOR")
 end)
