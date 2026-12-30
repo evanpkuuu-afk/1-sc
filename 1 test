@@ -1,7 +1,7 @@
 --!strict
 --[[
 	========================================================================
-	TESLA FSD HIGHWAY AI v15.4 — FLASH GODMODE STEERING + 360° RADAR
+	TESLA FSD HIGHWAY AI v15.5 — APEX PREDICTIVE CONTROL + 360° RADAR
 	- 20-Beam 360° Surround LiDAR + 3D Halo Ring Mengelilingi Mobil (60 Hz)
 	- Strict Nearest-First Blocker Lock + Auto-Preempt (Anti Lompat Mobil!)
 	- Curve-Compensated Lane Check + Bumper-to-Bumper Distance + Physical Ray
@@ -593,7 +593,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -46, 1, 0)
 titleLbl.Position = UDim2.fromOffset(12, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "TESLA FSD v15.4 // FLASH GODMODE STEERING + NO-HESI"
+titleLbl.Text = "TESLA FSD v15.5 // APEX PREDICTIVE CONTROL + NO-HESI"
 titleLbl.TextColor3 = Color3.fromRGB(95, 225, 255)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
@@ -3852,6 +3852,12 @@ local function executeNoHesiActuation(
 		or baseLook
 
 	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
+	-- Prediksi drift lateral: kompensasi gerak menyamping sebelum mobil keluar dari koridor.
+	-- Horizon mengikuti jarak pandang, tetapi dibatasi agar tidak bereaksi berlebihan saat FPS rendah.
+	local lateralVelocity = curVel:Dot(roadRight)
+	local lateralPredictionTime = math.clamp(lookDist / math.max(egoForwardSpeed, 80), 0.08, 0.28)
+	local predictedLateralDrift = lateralVelocity * lateralPredictionTime
+	targetLatOnRoad -= predictedLateralDrift * 0.78
 	local targetDirFlat = (roadFwd * lookDist + roadRight * targetLatOnRoad)
 	if targetDirFlat.Magnitude < 0.01 then
 		targetDirFlat = roadFwd
@@ -3871,13 +3877,14 @@ local function executeNoHesiActuation(
 
 	-- Prediksi yaw: redam sedikit sesuai putaran aktual supaya respons tajam tidak memantul.
 	local yawRateNow = root.AssemblyAngularVelocity:Dot(smoothedRoadNormal)
-	local yawDampingTime = math.clamp(0.028 + egoForwardSpeed * 0.000035, 0.028, 0.060)
+	-- Damping adaptif lebih kuat pada kecepatan tinggi untuk menahan overshoot dan osilasi.
+	local yawDampingTime = math.clamp(0.045 + egoForwardSpeed * 0.000060, 0.045, 0.095)
 	local predictiveAngle = math.clamp(clampedAngle - yawRateNow * yawDampingTime, -maxAngle, maxAngle)
 
 	-- Slew limiter nonlinear: percepat saat error besar, perlambat dekat target.
 	local steerError = math.abs(predictiveAngle - smoothedSteerAngle)
 	local normalizedError = math.clamp(steerError / math.max(0.08, maxAngle), 0, 1)
-	local reactionBoost = 1 + 1.35 * normalizedError * normalizedError
+	local reactionBoost = 1 + 1.75 * normalizedError * normalizedError
 	local maxAngleStep = preset.SteerSlewRate * speedSteerScale * curveSteerBoost * reactionBoost * dt
 	smoothedSteerAngle += math.clamp(predictiveAngle - smoothedSteerAngle, -maxAngleStep, maxAngleStep)
 
@@ -3895,11 +3902,11 @@ local function executeNoHesiActuation(
 	local seatToRootRot = seat.CFrame.Rotation:Inverse() * root.CFrame.Rotation
 	local desiredRootRot = desiredSeatRot * seatToRootRot
 
-	local dynamicResp = preset.AlignResp * (1 + math.clamp(curveStrength * 1.15, 0, 0.62))
+	local dynamicResp = preset.AlignResp * (1 + math.clamp(curveStrength * 1.35, 0, 0.78))
 	local align = ensureActuator(root, dynamicResp)
 	align.MaxTorque = math.max(2.2e7, root.AssemblyMass * 42000)
 	local kinematicCap = math.max(5.2, (math.max(0, egoForwardSpeed) / 12) * 0.90)
-	local yawCap = preset.MaxYawRate * math.clamp(620 / math.max(620, egoForwardSpeed), 0.86, 1) * (1 + math.clamp(curveStrength * 1.35, 0, 0.48))
+	local yawCap = preset.MaxYawRate * math.clamp(680 / math.max(680, egoForwardSpeed), 0.88, 1) * (1 + math.clamp(curveStrength * 1.50, 0, 0.55))
 	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
 	align.CFrame = desiredRootRot
 
