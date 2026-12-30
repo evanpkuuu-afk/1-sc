@@ -81,6 +81,7 @@ local Config = {
 
 -- State v15.7: anti-telat baca NPC + recovery tabrakan
 local Flash = {
+	wallDir = Vector3.zero, wallDist = 0, wallUntil = 0, -- sensor beton
 	rideHeight = 0, -- tinggi normal mobil dari aspal (dipelajari otomatis)
 	cornerGrip = 450, -- makin besar makin ngebut di tikungan
 	noBrake = true, -- padat tetap gas, tidak pernah rem otomatis (NO_HESI)
@@ -3853,6 +3854,52 @@ local function syncAC6HudValues(throttle: number, steerNorm: number)
 	end
 end
 
+-- Sensor tembok/beton penutup jalan. Mengembalikan jarak + arah belok yang terbuka.
+function Flash.wallScan(origin: Vector3, fwd: Vector3, speed: number): (number?, Vector3?)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	local skip: { Instance } = { visualsFolder }
+	if cachedEgoModel then table.insert(skip, cachedEgoModel) end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character then table.insert(skip, plr.Character) end
+	end
+	for _, entry in ipairs(cachedVehicleModels) do table.insert(skip, entry.model) end
+	local tf = Workspace:FindFirstChild("TrafficFolder")
+	if tf then table.insert(skip, tf) end
+	params.FilterDescendantsInstances = skip
+
+	local range = math.clamp(speed * 1.2, 150, 900)
+	local right = fwd:Cross(Vector3.yAxis).Unit
+	local hits, nearest = 0, range
+	for _, off in ipairs({ -6, 0, 6 }) do
+		local hit = Workspace:Raycast(origin + right * off + Vector3.new(0, 0.8, 0), fwd * range, params)
+		-- Hanya bidang tegak yang menghadap kita (bukan pagar samping / tanjakan)
+		if hit and hit.Instance.Anchored and math.abs(hit.Normal.Y) < 0.35 and hit.Normal:Dot(-fwd) > 0.55 then
+			hits += 1
+			nearest = math.min(nearest, hit.Distance)
+		end
+	end
+	if hits < 2 then
+		return nil, nil
+	end
+
+	-- Cari sudut terkecil yang lolos; kiri dicek dulu (positif = kiri)
+	local bestDir, bestFree = fwd, 0
+	for _, deg in ipairs({ 15, -15, 28, -28, 42, -42, 58, -58, 75, -75 }) do
+		local dir = rotateVecY(fwd, math.rad(deg)).Unit
+		local hit = Workspace:Raycast(origin + Vector3.new(0, 0.8, 0), dir * (nearest + 80), params)
+		local free = hit and hit.Distance or (nearest + 80)
+		if free > nearest + 45 then
+			return nearest, dir
+		end
+		if free > bestFree then
+			bestDir, bestFree = dir, free
+		end
+	end
+	return nearest, bestDir
+end
+
 local function executeNoHesiActuation(
 	seat: VehicleSeat,
 	root: BasePart,
@@ -3952,6 +3999,15 @@ local function executeNoHesiActuation(
 		desiredFlatFwd = recoverDir
 		smoothedSteerAngle = 0
 	end
+	local wallDist, openDir = Flash.wallScan(root.Position, seatFwd, egoForwardSpeed)
+	if wallDist and openDir and wallDist < math.max(90, egoForwardSpeed * 0.7) then
+		Flash.wallDist, Flash.wallDir, Flash.wallUntil = wallDist, openDir, now + 0.35
+	end
+	local avoidingWall = now < Flash.wallUntil
+	if avoidingWall then
+		desiredFlatFwd = Flash.wallDir
+		smoothedSteerAngle = 0
+	end
 
 	local rightVec = desiredFlatFwd:Cross(smoothedRoadNormal)
 	if rightVec.Magnitude < 0.001 then
@@ -4003,6 +4059,14 @@ local function executeNoHesiActuation(
 		curVertY = math.min(curVertY, 5)
 		root.AssemblyAngularVelocity = Vector3.zero
 		throttleCmd = 1
+	end
+	-- Rem menuju beton: makin dekat makin pelan supaya sempat belok
+	if wallDist then
+		nextSpeed = math.min(nextSpeed, math.max(80, (wallDist - 15) * 2.2))
+	end
+	if avoidingWall then
+		moveDir = Flash.wallDir
+		statusText = string.format("TEMBOK %dst: BELOK", math.floor(Flash.wallDist))
 	end
 	Flash.lastSpeed = nextSpeed
 	local finalHoriz = moveDir * nextSpeed
