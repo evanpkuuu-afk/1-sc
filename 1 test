@@ -122,9 +122,9 @@ local StylePresets = {
 		-- Margin lebih besar dan horizon lebih panjang agar keputusan menyalip dibuat lebih awal.
 		PassMargin = 2.45,
 		PlayerExtraMargin = 2.0,
-		ActionZoneTime = 2.25,
-		ActionZoneMin = 125,
-		ActionZoneMax = 420,
+		ActionZoneTime = 3.25,
+		ActionZoneMin = 180,
+		ActionZoneMax = 1000,
 		LookaheadScale = 0.40,
 		CutLookaheadScale = 0.38,
 		CruiseMaxAngle = 0.34,
@@ -1664,7 +1664,7 @@ local function updateVehicleTrackers(
 			local dLat = rel:Dot(roadRight)
 
 			-- Cakupan 360°: dari -85st di belakang sampai lookahead+90st di depan
-			if dLong > -85 and dLong < lookahead + 90 and math.abs(dLat) < 88 then
+			if dLong > -120 and dLong < lookahead + 120 and math.abs(dLat) < 110 then
 				local prim = mdl.PrimaryPart or mdl:FindFirstChildWhichIsA("BasePart", true)
 				local physVel = prim and prim.AssemblyLinearVelocity or Vector3.zero
 				local dt = now - tr.lastUpdate
@@ -4268,7 +4268,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 	local horizVel = Vector3.new(curVel.X, 0, curVel.Z)
 	local egoSpeedAlongRoad = horizVel:Dot(roadFwd)
 	local egoForwardSpeed = (egoSpeedAlongRoad >= -1) and horizVel.Magnitude or 0
-	local lookahead = math.clamp(math.max(egoForwardSpeed, 45) * 2.4, 180, 340)
+	local lookahead = math.clamp(math.max(egoForwardSpeed, 45) * 4.8, 300, 1200)
 
 	registryAccum += dt
 	if registryAccum >= 0.12 then
@@ -4318,89 +4318,103 @@ RunService.Heartbeat:Connect(function(dt: number)
 	end
 end)
 
-refreshButtons()
+refreshButtons()-- ========================================================================
+-- 16. HIGH-SPEED PREDICTIVE SAFETY SUPERVISOR
+-- Dynamic stopping distance + predicted 2D collision corridor.
+-- Runs after the normal controller; does not assume a fixed TTC threshold.
 -- ========================================================================
--- 16. ANTI-COLLISION GUARD (TERINTEGRASI, AKTIF SELAMA AUTOPILOT ON)
--- Emergency brake override: memantau target yang sudah dilacak sistem utama.
--- Tidak mengganti planner No-Hesi; hanya mengambil alih saat risiko tabrakan tinggi.
--- ========================================================================
-local ACG = {
-	Braking = false,
-	SafeTime = 0,
-	LastReason = "",
+local HSS = {
+    Braking = false,
+    SafeTime = 0,
+    LastReason = "",
+    -- Conservative game-physics estimate; tune only after observing actual braking.
+    DecelEstimate = 55,
+    ReactionTime = 0.22,
+    SafetyMargin = 22,
 }
 
-local ACG_BIND_NAME = "TESLA_FSD_ANTI_COLLISION_GUARD"
+local HSS_BIND_NAME = "TESLA_FSD_HIGH_SPEED_SAFETY_SUPERVISOR"
+RunService:BindToRenderStep(HSS_BIND_NAME, Enum.RenderPriority.Last.Value, function(dt: number)
+    if not Config.Enabled then
+        HSS.Braking = false
+        HSS.SafeTime = 0
+        return
+    end
 
-RunService:BindToRenderStep(ACG_BIND_NAME, Enum.RenderPriority.Last.Value, function(dt: number)
-	-- Guard hanya aktif ketika autopilot ON dan pemain berada di kendaraan.
-	if not Config.Enabled then
-		ACG.Braking = false
-		ACG.SafeTime = 0
-		return
-	end
+    local seat, _, root = getEgoVehicle()
+    if not seat or not root then
+        HSS.Braking = false
+        HSS.SafeTime = 0
+        return
+    end
 
-	local seat, _, root = getEgoVehicle()
-	if not seat or not root then
-		ACG.Braking = false
-		ACG.SafeTime = 0
-		return
-	end
+    local vel = root.AssemblyLinearVelocity
+    local egoLong = vel:Dot(roadFwd)
+    local egoLat = vel:Dot(roadRight)
+    local speed = math.max(0, egoLong)
+    local decel = math.max(18, HSS.DecelEstimate)
+    local reactionDist = speed * HSS.ReactionTime
+    local brakeDist = (speed * speed) / (2 * decel)
+    local stopDist = reactionDist + brakeDist + HSS.SafetyMargin
 
-	local velocity = root.AssemblyLinearVelocity
-	local egoForward = velocity:Dot(roadFwd)
-	local egoLateral = velocity:Dot(roadRight)
-	local egoSpeed = math.max(0, egoForward)
-	local emergency = false
-	local emergencyReason = ""
-	local bestTTC = math.huge
+    local danger = false
+    local dangerScore = math.huge
+    local dangerLabel = ""
 
-	for _, tr in ipairs(activeTargets) do
-		if tr.model and tr.model.Parent and not tr.isOncoming then
-			-- Prediksi apakah badan kendaraan akan saling overlap secara lateral.
-			local relativeLateralSpeed = tr.vLat - egoLateral
-			local horizon = 1.25
-			local predictedLat = tr.latFromMyLane + relativeLateralSpeed * horizon
-			local halfWidth = (cachedEgoW * 0.5) + (tr.width * 0.5) + 1.25
-			local lateralOverlap = math.min(math.abs(tr.latFromMyLane), math.abs(predictedLat)) <= halfWidth
-				or (tr.latFromMyLane * predictedLat <= 0)
+    for _, tr in ipairs(activeTargets) do
+        if tr.model and tr.model.Parent then
+            local gap = tr.bumperGap
+            local relLong = egoLong - tr.vLong
+            local relLat = tr.vLat - egoLat
+            local halfWidth = cachedEgoW * 0.5 + tr.width * 0.5 + 2.0
 
-			if lateralOverlap then
-				local closingSpeed = egoForward - tr.vLong
-				if closingSpeed > 0.5 then
-					local gap = tr.bumperGap
-					local ttc = math.max(0, gap) / closingSpeed
-					local reactionDistance = egoSpeed * 0.35
-					local brakingDistance = (egoSpeed * egoSpeed) / (2 * 42)
-					local requiredGap = reactionDistance + brakingDistance + 5
+            -- Predict time until longitudinal bumper overlap.
+            local tLong = math.huge
+            if gap <= 0 then
+                tLong = 0
+            elseif relLong > 0.5 then
+                tLong = gap / relLong
+            end
 
-					if (ttc <= 0.95 and gap > -2) or (gap <= requiredGap and gap > -cachedEgoL) then
-						emergency = true
-						if ttc < bestTTC then
-							bestTTC = ttc
-							emergencyReason = string.format("ANTI-COLLISION: %s | TTC %.2fs", tr.label, ttc)
-						end
-					end
-				end
-			end
-		end
-	end
+            -- If closing is slow, still test whether current lane occupancy is unsafe.
+            local horizon = math.clamp(math.max(1.0, stopDist / math.max(speed, 1)), 1.0, 5.0)
+            local tCheck = (tLong < horizon) and tLong or horizon
+            local predictedLat = tr.latFromMyLane + relLat * tCheck
+            local lateralMin = math.min(tr.latFromMyLane, predictedLat)
+            local lateralMax = math.max(tr.latFromMyLane, predictedLat)
+            local lateralOverlap = lateralMax >= -halfWidth and lateralMin <= halfWidth
 
-	if emergency then
-		ACG.Braking = true
-		ACG.SafeTime = 0
-		ACG.LastReason = emergencyReason
-		-- Override terakhir setelah kontrol No-Hesi agar rem darurat tidak tertimpa.
-		seat.ThrottleFloat = -1
-		seat.SteerFloat = math.clamp(seat.SteerFloat, -1, 1)
-		syncAC6HudValues(-1, seat.SteerFloat)
-	elseif ACG.Braking then
-		ACG.SafeTime += dt
-		-- Lepas rem setelah kondisi aman stabil sebentar, hindari rem berkedip.
-		if ACG.SafeTime >= 0.35 then
-			ACG.Braking = false
-			ACG.SafeTime = 0
-			ACG.LastReason = ""
-		end
-	end
+            -- Only vehicles ahead or already overlapping longitudinally are braking threats.
+            local longitudinalThreat = (gap > -cachedEgoL and (relLong > 0.5 or gap <= 0))
+            if longitudinalThreat and lateralOverlap then
+                local projectedGap = gap - math.max(0, relLong) * HSS.ReactionTime
+                local requiredGap = (speed * speed) / (2 * decel) + HSS.SafetyMargin
+                local imminent = (tLong <= 0.85) or (projectedGap <= requiredGap)
+                if imminent then
+                    local score = math.max(0, gap) / math.max(1, relLong)
+                    if score < dangerScore then
+                        danger = true
+                        dangerScore = score
+                        dangerLabel = tr.label or "Kendaraan"
+                    end
+                end
+            end
+        end
+    end
+
+    if danger then
+        HSS.Braking = true
+        HSS.SafeTime = 0
+        HSS.LastReason = dangerLabel
+        -- Emergency override after planner; negative throttle requests braking.
+        seat.ThrottleFloat = -1
+        syncAC6HudValues(-1, seat.SteerFloat)
+    elseif HSS.Braking then
+        HSS.SafeTime += dt
+        if HSS.SafeTime >= 0.45 then
+            HSS.Braking = false
+            HSS.SafeTime = 0
+            HSS.LastReason = ""
+        end
+    end
 end)
