@@ -111,23 +111,23 @@ local StylePresets = {
 		CommitBonus = 36,
 	},
 	FSD = {
-		PassMargin = 2.4,
+		PassMargin = 2.8,
 		PlayerExtraMargin = 1.8,
-		ActionZoneTime = 2.4,
+		ActionZoneTime = 2.2,
 		ActionZoneMin = 88,
-		ActionZoneMax = 600,
-		LookaheadScale = 0.22,
-		CutLookaheadScale = 0.15,
-		CruiseMaxAngle = 0.48,
-		CutMaxAngle = 0.68,
-		SteerSlewRate = 16.0,
-		AlignResp = 65,
-		MaxYawRate = 9.0,
-		LatVelocityAssist = 0.92,
+		ActionZoneMax = 450,
+		LookaheadScale = 0.36,
+		CutLookaheadScale = 0.24,
+		CruiseMaxAngle = 0.28,
+		CutMaxAngle = 0.42,
+		SteerSlewRate = 5.5,
+		AlignResp = 28,
+		MaxYawRate = 4.2,
+		LatVelocityAssist = 0.78,
 		BrakeTTC = 1.15,
-		AccelRate = 130,
+		AccelRate = 85,
 		NoHesiFullGas = false,
-		CommitBonus = 60,
+		CommitBonus = 48,
 	},
 	NO_HESI = {
 		-- Margin lebih besar dan horizon lebih panjang agar keputusan menyalip dibuat lebih awal.
@@ -3979,7 +3979,7 @@ local function executeNoHesiActuation(
 	if throttleCmd > 0 then
 		nextSpeed = math.min(activeSpeedTarget, egoForwardSpeed + preset.AccelRate * throttleCmd * dt)
 	elseif throttleCmd < 0 then
-		nextSpeed = math.max(Flash.brakeFloor, egoForwardSpeed + 900 * throttleCmd * dt)
+		nextSpeed = math.max(Flash.brakeFloor, egoForwardSpeed + (Config.DrivingStyle == "NO_HESI" and 900 or 160) * throttleCmd * dt)
 	else
 		nextSpeed = (egoForwardSpeed > activeSpeedTarget)
 				and math.max(activeSpeedTarget, egoForwardSpeed - 16 * dt)
@@ -4451,7 +4451,7 @@ local function evaluatePredictiveCutup(
             if tr.model.Parent then
                 -- Gerak relatif memanjang: |dLong + rv*t| < halfLong
                 local rv = tr.vLong - speed
-                local halfLong = (egoL + tr.length) * 0.5 + 1.5
+                local halfLong = (egoL + tr.length) * 0.5 + (Config.DrivingStyle == "NO_HESI" and 1.5 or 5.0)
                 local t1, t2 = 0, HORIZON
                 if math.abs(rv) > 0.5 then
                     local ta = (-halfLong - tr.dLong) / rv
@@ -4466,12 +4466,12 @@ local function evaluatePredictiveCutup(
                     local shift, slope = Flash.curve(tr.dLong)
                     local offset = tr.dLat - shift
                     local slide = math.clamp(tr.vLat - tr.vLong * slope, -30, 30)
-                    local halfWide = (egoW + tr.width) * 0.5 + 0.5
+                    local halfWide = (egoW + tr.width) * 0.5 + (Config.DrivingStyle == "NO_HESI" and 0.5 or 1.6)
 
                     for i = 0, 8 do
                         local t = t1 + (t2 - t1) * i / 8
                         local travel = speed * t
-                        local pathFrac = egoFrac + (frac - egoFrac) * quintic(t / (Config.DrivingStyle == "NO_HESI" and Flash.laneTime or 0.45))
+                        local pathFrac = egoFrac + (frac - egoFrac) * quintic(t / (Config.DrivingStyle == "NO_HESI" and Flash.laneTime or 0.8))
                         local egoOffset = sampleLaneX(pathFrac, travel, egoW) - (Flash.curve(travel))
                         if math.abs(offset + slide * math.min(t, 1.2) - egoOffset) < halfWide then
                             first = math.min(first, t)
@@ -4482,27 +4482,6 @@ local function evaluatePredictiveCutup(
             end
         end
         return first
-    end
-
-    -- FSD: posisi utama di garis putus-putus, pindah hanya kalau garis itu tertutup
-    if Config.DrivingStyle == "FSD" then
-        local lEdge, rEdge = sampleCarriagewayAt(20)
-        local width = rEdge - lEdge
-        local lanes = math.clamp(math.floor(width / detectedLaneWidth + 0.5), 2, 5)
-        local pad = egoW * 0.5 + 0.85
-        local usable = math.max(1, width - pad * 2)
-        local lineFrac, lineTTC, lineScore = preferredFrac, 0, -math.huge
-        for k = 1, lanes - 1 do
-            local frac = math.clamp((width * k / lanes - pad) / usable, 0, 1)
-            local ttc = laneTTC(frac)
-            local score = ttc * 100 - math.abs(frac - egoFrac) * 60
-            if score > lineScore then
-                lineFrac, lineTTC, lineScore = frac, ttc, score
-            end
-        end
-        if lineTTC > 1.4 then
-            return lineFrac, true, lineTTC * speed, "GARIS"
-        end
     end
 
     local preferredTTC = laneTTC(preferredFrac)
@@ -4650,8 +4629,7 @@ RunService.Heartbeat:Connect(function(dt: number)
             primaryBlockerDist = math.clamp(cutGap, 60, 1000)
             speedTargetOverride = getConfiguredTargetSpeed()
             throttleCmd = 1.0
-            decision = (cutReason == "GARIS") and "FSD: DI GARIS PUTUS-PUTUS"
-                or string.format("DENSE CUT-UP FULL GAS | CLEAR %.0fst", cutGap)
+            decision = string.format("DENSE CUT-UP FULL GAS | CLEAR %.0fst", cutGap)
         elseif cutReason == "DODGE" then
             targetFrac = cutFrac
             primaryTargetFrac = cutFrac
