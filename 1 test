@@ -109,23 +109,23 @@ local StylePresets = {
 		CommitBonus = 36,
 	},
 	FSD = {
-		PassMargin = 2.8,
+		PassMargin = 2.4,
 		PlayerExtraMargin = 1.8,
-		ActionZoneTime = 1.60,
+		ActionZoneTime = 2.4,
 		ActionZoneMin = 88,
-		ActionZoneMax = 195,
-		LookaheadScale = 0.36,
-		CutLookaheadScale = 0.24,
-		CruiseMaxAngle = 0.28,
-		CutMaxAngle = 0.42,
-		SteerSlewRate = 4.2,
-		AlignResp = 20,
-		MaxYawRate = 3.2,
-		LatVelocityAssist = 0.68,
+		ActionZoneMax = 600,
+		LookaheadScale = 0.22,
+		CutLookaheadScale = 0.15,
+		CruiseMaxAngle = 0.48,
+		CutMaxAngle = 0.68,
+		SteerSlewRate = 16.0,
+		AlignResp = 65,
+		MaxYawRate = 9.0,
+		LatVelocityAssist = 0.92,
 		BrakeTTC = 1.15,
-		AccelRate = 85,
+		AccelRate = 130,
 		NoHesiFullGas = false,
-		CommitBonus = 48,
+		CommitBonus = 60,
 	},
 	NO_HESI = {
 		-- Margin lebih besar dan horizon lebih panjang agar keputusan menyalip dibuat lebih awal.
@@ -1239,9 +1239,15 @@ end
 -- ========================================================================
 -- 7. SAMPLING KURVA JALAN & TOMBOL UI
 -- ========================================================================
+function Flash.curve(x: number): (number, number)
+	local c = math.clamp(x, 0, 150)
+	local slope = roadA1 + 2 * roadA2 * c
+	return roadA1 * c + roadA2 * c * c + slope * math.max(0, x - c), slope
+end
+
 local function sampleCarriagewayAt(s: number): (number, number, number)
 	local sClamped = math.max(0, s)
-	local center = roadA0 + roadA1 * sClamped + roadA2 * sClamped * sClamped
+	local center = roadA0 + (Flash.curve(sClamped))
 
 	local gY = nearGroundY
 	if #roadSlices > 0 then
@@ -1730,7 +1736,7 @@ local function updateVehicleTrackers(
 			local dLat = rel:Dot(roadRight)
 
 			-- Cakupan 360°: dari -85st di belakang sampai lookahead+90st di depan
-			if dLong > -120 and dLong < lookahead + 120 and math.abs(dLat) < 110 then
+			if dLong > -120 and dLong < lookahead + 120 and math.abs(dLat - (Flash.curve(dLong))) < 110 then
 				local prim = mdl.PrimaryPart or mdl:FindFirstChildWhichIsA("BasePart", true)
 				local physVel = prim and prim.AssemblyLinearVelocity or Vector3.zero
 				local dt = now - tr.lastUpdate
@@ -1760,7 +1766,7 @@ local function updateVehicleTrackers(
 
 				-- Jarak lateral terkompensasi lengkungan jalan dari lajur ego saat ini!
 				local sPos = math.max(0, dLong)
-				local laneCurveAtS = roadA1 * sPos + roadA2 * sPos * sPos
+				local laneCurveAtS = Flash.curve(sPos)
 				tr.latFromMyLane = dLat - laneCurveAtS
 
 				tr.vLong = tr.vel:Dot(roadFwd)
@@ -2091,7 +2097,7 @@ local function updateNpcMainCorridor()
 
 			if isMovingSameWay or isNpcSlow then
 				local sPos = math.max(0, tr.dLong)
-				local curveShift = roadA1 * sPos + roadA2 * sPos * sPos
+				local curveShift = Flash.curve(sPos)
 				local d0 = tr.dLat - curveShift
 				local weight = (tr.isPlayer and 0.65 or 1.45) * (1 / (1 + 0.006 * sPos))
 
@@ -2691,13 +2697,13 @@ local function updateWorldRoadFrame(
 	local prevY = baseGroundY
 	for _, sDist in ipairs(Config.RoadScanDistances) do
 		local curveShift = roadA1 * sDist + roadA2 * sDist * sDist
-		local predCenter = math.clamp(roadA0 + curveShift, -48, 48)
+		local predCenter = math.clamp(roadA0 + curveShift, -90, 90)
 
 		if npcCorridor.valid and npcCorridor.packCount >= 2 then
-			local npcPred = math.clamp(npcCorridor.centerD0 + curveShift, -48, 48)
+			local npcPred = math.clamp(npcCorridor.centerD0 + curveShift, -90, 90)
 			predCenter = predCenter * 0.45 + npcPred * 0.55
 		elseif markaCenterD ~= nil then
-			local markaPred = math.clamp(markaCenterD + curveShift, -48, 48)
+			local markaPred = math.clamp(markaCenterD + curveShift, -90, 90)
 			predCenter = predCenter * 0.55 + markaPred * 0.45
 		end
 
@@ -3908,6 +3914,7 @@ local function executeNoHesiActuation(
 			and math.clamp(math.min(math.max(28, primaryBlockerDist * 0.66), egoForwardSpeed * preset.CutLookaheadScale + 16), 24, 104)
 		or baseLook
 
+	lookDist = math.max(20, lookDist / (1 + math.abs(roadCurvature) * 180))
 	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
 	local targetDirFlat = (roadFwd * lookDist + roadRight * targetLatOnRoad)
 	if targetDirFlat.Magnitude < 0.01 then
@@ -4394,11 +4401,6 @@ local function evaluatePredictiveCutup(
     local egoFrac = getCurrentEgoFrac()
     local HORIZON = 2.6 -- detik ke depan
 
-    local function curveAt(x: number): (number, number)
-        local c = math.clamp(x, 0, 400)
-        return roadA1 * c + roadA2 * c * c, roadA1 + 2 * roadA2 * c
-    end
-
     -- Time-To-Collision (detik) kalau mengambil lajur "frac"
     local function laneTTC(frac: number): number
         local first = HORIZON
@@ -4418,7 +4420,7 @@ local function evaluatePredictiveCutup(
 
                 if t2 >= t1 and t1 < first then
                     -- Posisi NPC relatif terhadap lengkungan jalan + kecepatan pindah lajurnya
-                    local shift, slope = curveAt(tr.dLong)
+                    local shift, slope = Flash.curve(tr.dLong)
                     local offset = tr.dLat - shift
                     local slide = math.clamp(tr.vLat - tr.vLong * slope, -30, 30)
                     local halfWide = (egoW + tr.width) * 0.5 + 0.5
@@ -4426,8 +4428,8 @@ local function evaluatePredictiveCutup(
                     for i = 0, 8 do
                         local t = t1 + (t2 - t1) * i / 8
                         local travel = speed * t
-                        local pathFrac = egoFrac + (frac - egoFrac) * quintic(t / Flash.laneTime)
-                        local egoOffset = sampleLaneX(pathFrac, travel, egoW) - curveAt(travel)
+                        local pathFrac = egoFrac + (frac - egoFrac) * quintic(t / (Config.DrivingStyle == "NO_HESI" and Flash.laneTime or 0.45))
+                        local egoOffset = sampleLaneX(pathFrac, travel, egoW) - (Flash.curve(travel))
                         if math.abs(offset + slide * math.min(t, 1.2) - egoOffset) < halfWide then
                             first = math.min(first, t)
                             break
@@ -4613,6 +4615,16 @@ RunService.Heartbeat:Connect(function(dt: number)
 		and egoForwardSpeed < getConfiguredTargetSpeed() then
 		throttleCmd = 1.0
 		decision = "SATSET: FULL GAS"
+	end
+
+	if Config.DrivingStyle == "FSD" and manualSteer == 0 and math.abs(roadCurvature) > 0.0008 then
+		local limit = math.max(90, math.sqrt(220 / math.abs(roadCurvature)))
+		speedTargetOverride = math.min(speedTargetOverride or getConfiguredTargetSpeed(), limit)
+		if egoForwardSpeed > limit + 8 and throttleCmd > -0.4 then
+			Flash.brakeFloor = limit
+			throttleCmd = -0.4
+			decision = string.format("FSD: TIKUNGAN %d st/s", math.floor(limit))
+		end
 	end
 
 	-- 3. Render 360° Surround Radar (Halo Ring + 20 Sinar) + Tembok Virtual (60 Hz Instan!)
