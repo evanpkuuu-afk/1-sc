@@ -61,7 +61,7 @@ local Config = {
 	Visual3D = true,
 	Mode = "DRIVE", -- "DRIVE" | "SIDE_FARM"
 	DrivingStyle = "NO_HESI", -- "NO_HESI" | "FSD" | "CHILL"
-	TieSide = 1, -- Preferensi saat 50/50: 1 = KANAN, -1 = KIRI
+	TieSide = 0, -- 0 = NETRAL (ikut keadaan), 1 = KANAN, -1 = KIRI
 	TargetSpeed = 280, -- Target numerik dapat dinaikkan melewati 280 st/s
 	UnlimitedSpeed = false, -- Tombol ∞ terpisah; menghapus batas target dari script
 	MaxCarriagewayWidth = 56, -- 48 / 56 / 68
@@ -839,7 +839,7 @@ local tieBtn = Instance.new("TextButton")
 tieBtn.Size = UDim2.new(0.33, 0, 0, 26)
 tieBtn.Position = UDim2.new(0.34, 0, 0, 254)
 tieBtn.BackgroundColor3 = Color3.fromRGB(26, 56, 76)
-tieBtn.Text = "Imbang: KANAN"
+tieBtn.Text = "Imbang: NETRAL"
 tieBtn.TextColor3 = Color3.fromRGB(125, 225, 255)
 tieBtn.Font = Enum.Font.GothamBold
 tieBtn.TextSize = 10
@@ -1351,7 +1351,7 @@ local function refreshButtons()
 		styleBtn.BackgroundColor3 = Color3.fromRGB(24, 68, 52)
 		styleBtn.TextColor3 = Color3.fromRGB(125, 245, 180)
 	end
-	tieBtn.Text = (Config.TieSide == 1) and "Imbang: KANAN" or "Imbang: KIRI"
+	tieBtn.Text = (Config.TieSide == 1) and "Imbang: KANAN" or ((Config.TieSide == -1) and "Imbang: KIRI" or "Imbang: NETRAL")
 	widthBtn.Text = string.format("Lebar: %dst", Config.MaxCarriagewayWidth)
 	visBtn.Text = Config.Visual3D and "3D: ON" or "3D: OFF"
 	visBtn.BackgroundColor3 = Config.Visual3D and Color3.fromRGB(24, 58, 78) or Color3.fromRGB(38, 42, 54)
@@ -1399,7 +1399,7 @@ styleBtn.MouseButton1Click:Connect(function()
 end)
 
 tieBtn.MouseButton1Click:Connect(function()
-	Config.TieSide = -Config.TieSide
+	Config.TieSide = (Config.TieSide == 0) and 1 or ((Config.TieSide == 1) and -1 or 0)
 	lockedBlockerModel = nil
 	lockedPassSide = 0
 	commitLockUntil = 0
@@ -3749,7 +3749,13 @@ local function planNoHesiLidarCutUp(
 				scoreR -= interceptPenaltyR
 			end
 
-			chosenSide = (scoreR >= scoreL) and 1 or -1
+			if math.abs(scoreR - scoreL) < 4 then
+				-- Seimbang: pilih sisi yang geraknya paling pendek dari posisi sekarang
+				local mid = blocker.dLat
+				chosenSide = (mid > 0) and -1 or 1
+			else
+				chosenSide = (scoreR > scoreL) and 1 or -1
+			end
 		end
 	end
 
@@ -4460,6 +4466,26 @@ local function evaluatePredictiveCutup(
     return preferredFrac, false, 0, "NO SAFE CORRIDOR"
 end
 
+-- Saat padat: cari NPC terdekat di lajur kita, kembalikan kecepatannya kalau sudah terlalu dekat
+function Flash.followSpeed(egoSpeed: number, egoW: number): number?
+    local nearest = nil
+    for _, tr in ipairs(activeTargets) do
+        if not tr.isOncoming and tr.bumperGap > -2
+            and math.abs(tr.latFromMyLane) < (egoW + tr.width) * 0.5 + 1.0
+            and (not nearest or tr.bumperGap < nearest.bumperGap) then
+            nearest = tr
+        end
+    end
+    if not nearest then
+        return nil
+    end
+    local closing = math.max(0, egoSpeed - nearest.vLong)
+    if nearest.bumperGap > (closing * closing) / 1800 + closing * 0.1 + 20 then
+        return nil -- masih jauh, tetap gas
+    end
+    return math.max(40, nearest.vLong - ((nearest.bumperGap < 8) and 12 or 2))
+end
+
 -- ========================================================================
 -- 17. LOOP UTAMA REAL-TIME (HEARTBEAT — 360° RADAR & TEMBOK 60 HZ!)
 -- ========================================================================
@@ -4566,7 +4592,17 @@ RunService.Heartbeat:Connect(function(dt: number)
             primaryBlockerDist = math.clamp(cutGap, 40, 1000)
             decision = "HINDARI: CARI RUANG TERPANJANG"
         elseif cutReason == "NO SAFE CORRIDOR" then
-            decision = "TRAFFIC PACKED | NO SAFE CUT"
+            decision = "PADAT: MENUNGGU CELAH"
+            local follow = Flash.followSpeed(egoForwardSpeed, cachedEgoW)
+            if follow then
+                Flash.brakeFloor = follow
+                throttleCmd = -1.0
+                targetFrac = getCurrentEgoFrac()
+                primaryTargetFrac = targetFrac
+                primaryIsCutting = false
+                primaryIsBlocked = true
+                decision = "PADAT: TAHAN LAJUR, IKUTI NPC"
+            end
         end
     end
 
