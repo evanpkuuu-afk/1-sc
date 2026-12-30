@@ -31,13 +31,19 @@ type LidarBeamSpec = {
 
 local SurroundLidarSpecs: { LidarBeamSpec } = {
 	-- 7 Sinar Depan Rapat (Jarak Jauh 210st)
-	{ angleDeg = 0, maxRange = 210, sector = "FRONT" },
+	{ angleDeg = 0, maxRange = 360, sector = "FRONT" },
+	{ angleDeg = -4, maxRange = 340, sector = "FRONT" },
+	{ angleDeg = 4, maxRange = 340, sector = "FRONT" },
 	{ angleDeg = -8, maxRange = 210, sector = "FRONT" },
 	{ angleDeg = 8, maxRange = 210, sector = "FRONT" },
 	{ angleDeg = -16, maxRange = 200, sector = "FRONT" },
 	{ angleDeg = 16, maxRange = 200, sector = "FRONT" },
 	{ angleDeg = -24, maxRange = 185, sector = "FRONT" },
-	{ angleDeg = 24, maxRange = 185, sector = "FRONT" },
+	{ angleDeg = 24, maxRange = 300, sector = "FRONT" },
+	{ angleDeg = -32, maxRange = 260, sector = "FRONT_L" },
+	{ angleDeg = 32, maxRange = 260, sector = "FRONT_R" },
+	{ angleDeg = -52, maxRange = 190, sector = "FRONT_L" },
+	{ angleDeg = 52, maxRange = 190, sector = "FRONT_R" },
 	-- 4 Sinar Serong Depan (Deteksi Potongan Diagonal)
 	{ angleDeg = -42, maxRange = 95, sector = "FRONT_L" },
 	{ angleDeg = 42, maxRange = 95, sector = "FRONT_R" },
@@ -69,7 +75,7 @@ local Config = {
 
 	LaneFractions = { 0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.92 },
 	RoadScanDistances = { 16, 38, 64, 94, 128 },
-	LidarMaxRange = 210,
+	LidarMaxRange = 360, -- diperbarui adaptif terhadap kecepatan ego
 
 	DefaultCarW = 7.0,
 	DefaultCarL = 16.0,
@@ -1841,7 +1847,8 @@ local function updateSurroundLidar360(egoPos: Vector3, seatFwd: Vector3, egoW: n
 
 	for idx, spec in ipairs(SurroundLidarSpecs) do
 		local angDeg = spec.angleDeg
-		local maxRange = spec.maxRange
+		local frontScale = (spec.sector == "FRONT" or spec.sector == "FRONT_L" or spec.sector == "FRONT_R") and 1.0 or 0.42
+		local maxRange = math.max(spec.maxRange, Config.LidarMaxRange * frontScale)
 		local rad = math.rad(angDeg)
 		local beamDir = rotateVecY(seatFwd, rad).Unit
 		local dirLat = beamDir:Dot(roadRight)
@@ -3276,19 +3283,6 @@ local function computeNextStepAdvisor(
 	end
 end
 
--- Adaptive traffic pacing: follow a blocker safely when no passing corridor is available.
-local function getTrafficFollowThrottle(egoSpeed: number, npcSpeed: number, bumperGap: number, egoLength: number): number
-    local speed = math.max(0, egoSpeed)
-    local desiredGap = math.clamp(14 + speed * 0.48 + egoLength * 0.35, 22, 150)
-    local gapError = bumperGap - desiredGap
-    local targetSpeed = math.max(0, npcSpeed + math.clamp(gapError * 0.72, -85, 32))
-    local speedError = targetSpeed - speed
-    if gapError < -8 then
-        return math.clamp(speedError / 62, -1, -0.12)
-    end
-    return math.clamp(speedError / 85, -0.75, 0.55)
-end
-
 local function planSideBySideFarm(
 	egoForwardSpeed: number,
 	egoW: number,
@@ -3338,12 +3332,25 @@ local function planSideBySideFarm(
 
 	-- Periksa kendaraan lain di koridor samping yang akan ditempati.
 	local function sideIsClear(candidateX: number): boolean
+		-- Prediksi koridor 2D, bukan hanya memeriksa posisi NPC saat ini.
+		-- Simulasikan perpindahan ego ke sisi target dan kendaraan lain selama 3.2 s.
+		local horizon = math.clamp(2.2 + egoForwardSpeed / 650, 2.2, 4.0)
+		local step = 0.20
+		local sideHalf = (egoW * 0.5) + 1.0
 		for _, other in ipairs(activeTargets) do
-			if other.model ~= npc.model and not other.isOncoming then
-				local longOverlap = math.abs(other.dLong - npc.dLong) < ((other.length + npc.length) * 0.5 + 5.0)
-				local lateralOverlap = math.abs(other.dLat - candidateX) < ((other.width + egoW) * 0.5 + 1.8)
-				if longOverlap and lateralOverlap then
-					return false
+			if other.model ~= npc.model then
+				for t = 0, horizon, step do
+					local egoLongAt = egoForwardSpeed * t
+					local otherLongAt = other.dLong + other.vLong * t
+					local otherLatAt = other.dLat + other.vLat * t
+					local blend = math.clamp(t / math.max(0.45, horizon * 0.62), 0, 1)
+					local egoLatAt = candidateX * blend
+					local longClearance = (egoL + other.length) * 0.5 + 4.0
+					local latClearance = sideHalf + other.width * 0.5 + 2.2
+					if math.abs(otherLongAt - egoLongAt) < longClearance
+						and math.abs(otherLatAt - egoLatAt) < latClearance then
+						return false
+					end
 				end
 			end
 		end
@@ -3369,24 +3376,21 @@ local function planSideBySideFarm(
 			primaryIsCutting = false
 			primaryIsBlocked = true
 			primaryTargetFrac = getCurrentEgoFrac()
-			local followThrottle = getTrafficFollowThrottle(egoForwardSpeed, npc.vLong, npc.bumperGap, egoL)
-			speedTargetOverride = math.max(0, npc.vLong)
-			return primaryTargetFrac, followThrottle, "SIDE FARM: PADAT / IKUT KECEPATAN NPC"
+			return primaryTargetFrac, 1.0, "SIDE FARM: SISI PENUH / GAS POLL"
 		end
 	end
 	sideFarmSide = side
 
 	local desiredX = (side == -1) and leftX or rightX
 	desiredX = math.clamp(desiredX, roadL + roadPad, roadR - roadPad)
-	local targetDist = math.clamp(npc.dLong, 24, 92)
+	local targetDist = math.clamp(math.max(npc.dLong, egoForwardSpeed * 0.85), 32, 260)
 	local candidateFrac = worldXToFrac(desiredX, targetDist, egoW)
 	local pathSafe = isCutPathSafe(candidateFrac, egoForwardSpeed, egoW, egoL, 3.0, npc.model)
 	if not pathSafe then
-		speedTargetOverride = math.max(0, npc.vLong)
+		speedTargetOverride = getConfiguredTargetSpeed()
 		primaryIsCutting = false
 		primaryIsBlocked = true
-		local followThrottle = getTrafficFollowThrottle(egoForwardSpeed, npc.vLong, npc.bumperGap, egoL)
-		return getCurrentEgoFrac(), followThrottle, "SIDE FARM: JALUR BELUM AMAN / IKUT NPC"
+		return getCurrentEgoFrac(), 1.0, "SIDE FARM: JALUR BELUM AMAN / GAS POLL"
 	end
 	primaryTargetFrac = candidateFrac
 	committedTargetFrac = primaryTargetFrac
@@ -3401,13 +3405,8 @@ local function planSideBySideFarm(
 	local configuredMax = getConfiguredTargetSpeed()
 	local longitudinalGap = math.abs(npc.dLong)
 	local approachPhase = longitudinalGap > 34
+	speedTargetOverride = configuredMax
 	local throttle = 1.0
-	if longitudinalGap < math.clamp(egoForwardSpeed * 1.15, 45, 190) then
-		throttle = getTrafficFollowThrottle(egoForwardSpeed, npc.vLong, npc.bumperGap, egoL)
-		speedTargetOverride = math.max(0, npc.vLong + 18)
-	else
-		speedTargetOverride = configuredMax
-	end
 
 	local sideName = (side == -1) and "KIRI" or "KANAN"
 	local phaseLabel = approachPhase and "APPROACH FULL GAS" or "SIDE-BY-SIDE FULL GAS"
@@ -3429,10 +3428,7 @@ local function planNoHesiLidarCutUp(
 	local now = os.clock()
 	local evalSpeed = math.max(egoForwardSpeed, 35)
 	local egoFrac = getCurrentEgoFrac()
-	local actionZoneDist = math.clamp(
-		evalSpeed * (preset.ActionZoneTime + 0.65) + (evalSpeed * evalSpeed) / (2 * 72) + 24,
-		math.max(150, preset.ActionZoneMin), 1250
-	)
+	local actionZoneDist = math.clamp(evalSpeed * preset.ActionZoneTime, preset.ActionZoneMin, preset.ActionZoneMax)
 
 	-- 1. Kepadatan Tol di 3 Lajur Utama
 	local carsSameWay = 0
@@ -3724,10 +3720,8 @@ local function planNoHesiLidarCutUp(
 		nextAdvisorFrac = egoFrac
 		nextAdvisorText = "3 LAJUR PENUH!"
 		nextAdvisorState = "BLOCKED"
-		-- No safe slot: settle behind traffic instead of accelerating into its rear.
-		local followThrottle = getTrafficFollowThrottle(egoForwardSpeed, blocker.vLong, blocker.bumperGap, egoL)
-		speedTargetOverride = math.max(0, blocker.vLong)
-		return egoFrac, followThrottle, "PADAT: FOLLOW / TUNGGU CELAH"
+		local brakeCmd = (blocker.ttc < preset.BrakeTTC or blocker.bumperGap < 32) and -0.95 or -0.42
+		return egoFrac, brakeCmd, "TERBLOKIR (REM)"
 	end
 
 	lockedBlockerModel = blocker.model
@@ -4294,7 +4288,9 @@ RunService.Heartbeat:Connect(function(dt: number)
 	local horizVel = Vector3.new(curVel.X, 0, curVel.Z)
 	local egoSpeedAlongRoad = horizVel:Dot(roadFwd)
 	local egoForwardSpeed = (egoSpeedAlongRoad >= -1) and horizVel.Magnitude or 0
-	local lookahead = math.clamp(math.max(egoForwardSpeed, 45) * 4.8, 300, 1200)
+	local lookahead = math.clamp(math.max(egoForwardSpeed, 35) * 7.0, 260, 1800)
+	-- Radar horizon berbasis waktu tempuh: lebih jauh saat cepat, tetap rapat saat lambat.
+	Config.LidarMaxRange = math.clamp(egoForwardSpeed * 3.2 + 150, 180, 1500)
 
 	registryAccum += dt
 	if registryAccum >= 0.12 then
@@ -4355,8 +4351,8 @@ local HSS = {
     LastReason = "",
     -- Conservative game-physics estimate; tune only after observing actual braking.
     DecelEstimate = 55,
-    ReactionTime = 0.30,
-    SafetyMargin = 38,
+    ReactionTime = 0.22,
+    SafetyMargin = 22,
 }
 
 local HSS_BIND_NAME = "TESLA_FSD_HIGH_SPEED_SAFETY_SUPERVISOR"
@@ -4378,7 +4374,7 @@ RunService:BindToRenderStep(HSS_BIND_NAME, Enum.RenderPriority.Last.Value, funct
     local egoLong = vel:Dot(roadFwd)
     local egoLat = vel:Dot(roadRight)
     local speed = math.max(0, egoLong)
-    local decel = math.clamp(HSS.DecelEstimate, 32, 72)
+    local decel = math.max(18, HSS.DecelEstimate)
     local reactionDist = speed * HSS.ReactionTime
     local brakeDist = (speed * speed) / (2 * decel)
     local stopDist = reactionDist + brakeDist + HSS.SafetyMargin
@@ -4415,7 +4411,7 @@ RunService:BindToRenderStep(HSS_BIND_NAME, Enum.RenderPriority.Last.Value, funct
             if longitudinalThreat and lateralOverlap then
                 local projectedGap = gap - math.max(0, relLong) * HSS.ReactionTime
                 local requiredGap = (speed * speed) / (2 * decel) + HSS.SafetyMargin
-                local imminent = (tLong <= 0.85) or (projectedGap <= requiredGap)
+                local imminent = (tLong <= 0.28) or (gap <= 0 and lateralOverlap)
                 if imminent then
                     local score = math.max(0, gap) / math.max(1, relLong)
                     if score < dangerScore then
