@@ -73,7 +73,7 @@ local Config = {
 
 	DefaultCarW = 7.0,
 	DefaultCarL = 16.0,
-	RearWallClearMargin = 2.4,
+	RearWallClearMargin = 8.0, -- Kembali ke lajur hanya setelah bagian belakang mobil player melewati depan NPC + 8 st.
 	WallPreviewMaxDist = 260,
 	MinSteerSpeed = 8,
 	FullSteerSpeed = 24,
@@ -126,7 +126,7 @@ local StylePresets = {
 		ActionZoneMin = 180,
 		ActionZoneMax = 1000,
 		LookaheadScale = 0.40,
-		CutLookaheadScale = 0.38,
+		CutLookaheadScale = 0.52,
 		CruiseMaxAngle = 0.34,
 		CutMaxAngle = 0.56,
 		SteerSlewRate = 7.2,
@@ -592,7 +592,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -46, 1, 0)
 titleLbl.Position = UDim2.fromOffset(12, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "TESLA FSD v15.1 // NPC REAR RADAR 65ST + PREDICTIVE"
+titleLbl.Text = "TESLA FSD v15.1 // NO-HESI + NPC REAR RADAR + CURVE ASSIST"
 titleLbl.TextColor3 = Color3.fromRGB(95, 225, 255)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
@@ -3844,7 +3844,8 @@ local function executeNoHesiActuation(
     local curveLookBoost = 1 + math.clamp(curveStrength * 1.65, 0, 0.58)
 	local baseLook = math.clamp((egoForwardSpeed * preset.LookaheadScale + 28) * curveLookBoost, 36, 205)
 	local lookDist = primaryIsCutting
-			and math.clamp(math.min(math.max(34, primaryBlockerDist * 0.90), egoForwardSpeed * preset.CutLookaheadScale + 30), 34, 145)
+			-- Mulai menggeser lebih dini; target jauh mengurangi gerakan mendadak saat sudah menempel NPC.
+			and math.clamp(math.min(math.max(72, primaryBlockerDist * 0.82), egoForwardSpeed * 0.58 + 58), 72, 225)
 		or baseLook
 
 	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
@@ -4162,16 +4163,17 @@ local function updateVisuals(egoPos: Vector3, egoForwardSpeed: number, egoW: num
 				col = Color3.fromRGB(255, 195, 50)
 			end
 
-            -- Visual warning fan: 65 studs ke belakang NPC, melebar ke kiri/kanan.
+            -- Radar NPC dipanjangkan: deteksi visual lebih awal dari bumper belakang NPC.
+            -- Garis tengah 90 st; fan diagonal 72 st dengan lebar 8 st.
             local rays = npcRearRadarLines[used3D]
             local npcCF = tr.model:GetPivot()
             local npcFwd = Vector3.new(npcCF.LookVector.X, 0, npcCF.LookVector.Z)
             if npcFwd.Magnitude < 0.01 then npcFwd = roadFwd else npcFwd = npcFwd.Unit end
             local npcRight = npcFwd:Cross(Vector3.yAxis).Unit
             local rear = tr.pos - npcFwd * (tr.length * 0.5 + 0.25) + Vector3.new(0, 1.0, 0)
-            local rearCenter = rear - npcFwd * 65
-            local rearLeft = rear - npcFwd * 52 - npcRight * 18
-            local rearRight = rear - npcFwd * 52 + npcRight * 18
+            local rearCenter = rear - npcFwd * 90
+            local rearLeft = rear - npcFwd * 72 - npcRight * 8
+            local rearRight = rear - npcFwd * 72 + npcRight * 8
             local rayColor = (tr.threat == "HAZARD" or tr.threat == "OVERTAKE") and Color3.fromRGB(255, 65, 65)
                 or Color3.fromRGB(255, 190, 55)
             setNpcRadarLine(rays.a, rear, rearCenter, rayColor)
@@ -4376,12 +4378,6 @@ local registryAccum = 1.0
 local markaScanAccum = 1.0
 local roadScanAccum = 1.0
 local uiAccum = 0.0
--- 400 Hz fixed-step target for prediction math. Roblox cannot force 400 rendered
--- frames or 400 fresh physics/network samples; Heartbeat supplies the available samples.
-local NPC_RADAR_PREDICTION_HZ = 400
-local NPC_RADAR_PREDICTION_STEP = 1 / NPC_RADAR_PREDICTION_HZ
-local npcRadarPredictionAccumulator = 0.0
-local npcRadarPredictionTicks = 0
 
 RunService.Heartbeat:Connect(function(dt: number)
 	local seat, carModel, root = getEgoVehicle()
@@ -4435,15 +4431,6 @@ RunService.Heartbeat:Connect(function(dt: number)
 	end
 
 	updateVehicleTrackers(egoPos, egoForwardSpeed, carModel, lookahead)
-
-	-- Run prediction bookkeeping in 1/400 s fixed steps; visuals still render at FPS.
-	npcRadarPredictionAccumulator = math.min(npcRadarPredictionAccumulator + dt, 0.05)
-	local predictionSteps = 0
-	while npcRadarPredictionAccumulator >= NPC_RADAR_PREDICTION_STEP and predictionSteps < 20 do
-		npcRadarPredictionAccumulator -= NPC_RADAR_PREDICTION_STEP
-		npcRadarPredictionTicks += 1
-		predictionSteps += 1
-	end
 
 	markaScanAccum += dt
 	if markaScanAccum >= 0.08 then
@@ -4500,8 +4487,11 @@ RunService.Heartbeat:Connect(function(dt: number)
 		cleanupActuator()
 	end
 
-	-- Radar visuals refresh on every available Heartbeat; actual display cadence is frame-rate limited.
-	updateVisuals(egoPos, egoForwardSpeed, cachedEgoW)
+	uiAccum += dt
+	if uiAccum >= 0.04 then
+		uiAccum = 0
+		updateVisuals(egoPos, egoForwardSpeed, cachedEgoW)
+	end
 end)
 
 refreshButtons()-- ========================================================================
