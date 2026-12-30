@@ -1,7 +1,7 @@
 --!strict
 --[[
 	========================================================================
-	TESLA FSD HIGHWAY AI v15.2 — 360° SURROUND RADAR + STRICT NEAREST-FIRST
+	TESLA FSD HIGHWAY AI v15.0 — 360° SURROUND RADAR + STRICT NEAREST-FIRST
 	- 20-Beam 360° Surround LiDAR + 3D Halo Ring Mengelilingi Mobil (60 Hz)
 	- Strict Nearest-First Blocker Lock + Auto-Preempt (Anti Lompat Mobil!)
 	- Curve-Compensated Lane Check + Bumper-to-Bumper Distance + Physical Ray
@@ -21,7 +21,7 @@ local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
 -- ========================================================================
--- 1. KONFIGURASI TESLA FSD v15.2 (PREDICTIVE COLLISION GUARD)
+-- 1. KONFIGURASI TESLA FSD v15.0 (360° SURROUND + STRICT NEAREST-FIRST)
 -- ========================================================================
 type LidarBeamSpec = {
 	angleDeg: number,
@@ -592,7 +592,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -46, 1, 0)
 titleLbl.Position = UDim2.fromOffset(12, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "TESLA FSD v15.2 // PREDICTIVE COLLISION GUARD"
+titleLbl.Text = "TESLA FSD v15.1 // NO-HESI PRO + FAST SIDE FARM"
 titleLbl.TextColor3 = Color3.fromRGB(95, 225, 255)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
@@ -3787,69 +3787,6 @@ local function executeNoHesiActuation(
 	local curVel = root.AssemblyLinearVelocity
 	local curVertY = curVel.Y
 
-	-- ====================================================================
-	-- v15.2 PREDICTIVE COLLISION GUARD (ADDITIVE SAFETY LAYER)
-	-- Uses relative longitudinal motion + bounded NPC acceleration.
-	-- This is a client-side driving aid; it cannot override server hitboxes.
-	-- ====================================================================
-	local predictiveBrake = false
-	local latencyHorizon = 0.14 -- conservative visual/state age allowance, not measured ping
-	local collisionHorizon = 1.35
-	local bestPredictedTTC = math.huge
-
-	for _, tr in ipairs(activeTargets) do
-		if tr.model.Parent and not tr.isOncoming then
-			local halfCorridor = (egoW * 0.5) + (tr.width * 0.5) + 2.25
-			local lateralRisk = math.abs(tr.latFromMyLane) <= halfCorridor
-			local forwardRisk = tr.dLong > -2 and tr.bumperGap > -2
-			if lateralRisk and forwardRisk then
-				local gap = math.max(0, tr.bumperGap)
-				local closingSpeed = egoForwardSpeed - tr.vLong
-				local npcLongAcc = math.clamp(tr.acc:Dot(roadFwd), -55, 55)
-				-- Ego acceleration is deliberately not guessed from RPM/throttle.
-				-- Treat it as zero over this short horizon; closing speed remains measured.
-				local relativeAcc = -npcLongAcc
-				local compensatedGap = gap - closingSpeed * latencyHorizon
-					- 0.5 * relativeAcc * latencyHorizon * latencyHorizon
-				local compensatedClosing = closingSpeed + relativeAcc * latencyHorizon
-				local ttc = math.huge
-
-				if compensatedGap <= 0 then
-					ttc = 0
-				elseif math.abs(relativeAcc) < 0.05 then
-					if compensatedClosing > 0.5 then
-						ttc = compensatedGap / compensatedClosing
-					end
-				else
-					-- Solve gap - v*t - 0.5*a*t^2 = 0.
-					local qa = 0.5 * relativeAcc
-					local qb = compensatedClosing
-					local qc = -compensatedGap
-					local disc = qb * qb - 4 * qa * qc
-					if disc >= 0 then
-						local rootDisc = math.sqrt(disc)
-						local r1 = (-qb - rootDisc) / (2 * qa)
-						local r2 = (-qb + rootDisc) / (2 * qa)
-						if r1 > 0 then ttc = math.min(ttc, r1) end
-						if r2 > 0 then ttc = math.min(ttc, r2) end
-					end
-				end
-
-				if ttc < bestPredictedTTC then
-					bestPredictedTTC = ttc
-				end
-				-- Emergency override also protects NO_HESI full-gas mode.
-				if ttc <= collisionHorizon then
-					predictiveBrake = true
-				end
-			end
-		end
-	end
-
-	if predictiveBrake then
-		throttleCmd = -1.0
-	end
-
 	if manualSteer ~= 0 then
 		cleanupActuator()
 		seat.ThrottleFloat = math.clamp(throttleCmd, -1, 1)
@@ -4382,3 +4319,88 @@ RunService.Heartbeat:Connect(function(dt: number)
 end)
 
 refreshButtons()
+-- ========================================================================
+-- 16. ANTI-COLLISION GUARD (TERINTEGRASI, AKTIF SELAMA AUTOPILOT ON)
+-- Emergency brake override: memantau target yang sudah dilacak sistem utama.
+-- Tidak mengganti planner No-Hesi; hanya mengambil alih saat risiko tabrakan tinggi.
+-- ========================================================================
+local ACG = {
+	Braking = false,
+	SafeTime = 0,
+	LastReason = "",
+}
+
+local ACG_BIND_NAME = "TESLA_FSD_ANTI_COLLISION_GUARD"
+
+RunService:BindToRenderStep(ACG_BIND_NAME, Enum.RenderPriority.Last.Value, function(dt: number)
+	-- Guard hanya aktif ketika autopilot ON dan pemain berada di kendaraan.
+	if not Config.Enabled then
+		ACG.Braking = false
+		ACG.SafeTime = 0
+		return
+	end
+
+	local seat, _, root = getEgoVehicle()
+	if not seat or not root then
+		ACG.Braking = false
+		ACG.SafeTime = 0
+		return
+	end
+
+	local velocity = root.AssemblyLinearVelocity
+	local egoForward = velocity:Dot(roadFwd)
+	local egoLateral = velocity:Dot(roadRight)
+	local egoSpeed = math.max(0, egoForward)
+	local emergency = false
+	local emergencyReason = ""
+	local bestTTC = math.huge
+
+	for _, tr in ipairs(activeTargets) do
+		if tr.model and tr.model.Parent and not tr.isOncoming then
+			-- Prediksi apakah badan kendaraan akan saling overlap secara lateral.
+			local relativeLateralSpeed = tr.vLat - egoLateral
+			local horizon = 1.25
+			local predictedLat = tr.latFromMyLane + relativeLateralSpeed * horizon
+			local halfWidth = (cachedEgoW * 0.5) + (tr.width * 0.5) + 1.25
+			local lateralOverlap = math.min(math.abs(tr.latFromMyLane), math.abs(predictedLat)) <= halfWidth
+				or (tr.latFromMyLane * predictedLat <= 0)
+
+			if lateralOverlap then
+				local closingSpeed = egoForward - tr.vLong
+				if closingSpeed > 0.5 then
+					local gap = tr.bumperGap
+					local ttc = math.max(0, gap) / closingSpeed
+					local reactionDistance = egoSpeed * 0.35
+					local brakingDistance = (egoSpeed * egoSpeed) / (2 * 42)
+					local requiredGap = reactionDistance + brakingDistance + 5
+
+					if (ttc <= 0.95 and gap > -2) or (gap <= requiredGap and gap > -cachedEgoL) then
+						emergency = true
+						if ttc < bestTTC then
+							bestTTC = ttc
+							emergencyReason = string.format("ANTI-COLLISION: %s | TTC %.2fs", tr.label, ttc)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if emergency then
+		ACG.Braking = true
+		ACG.SafeTime = 0
+		ACG.LastReason = emergencyReason
+		-- Override terakhir setelah kontrol No-Hesi agar rem darurat tidak tertimpa.
+		seat.ThrottleFloat = -1
+		seat.SteerFloat = math.clamp(seat.SteerFloat, -1, 1)
+		syncAC6HudValues(-1, seat.SteerFloat)
+	elseif ACG.Braking then
+		ACG.SafeTime += dt
+		-- Lepas rem setelah kondisi aman stabil sebentar, hindari rem berkedip.
+		if ACG.SafeTime >= 0.35 then
+			ACG.Braking = false
+			ACG.SafeTime = 0
+			ACG.LastReason = ""
+		end
+	end
+end)
