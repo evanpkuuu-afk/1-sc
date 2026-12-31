@@ -3871,8 +3871,6 @@ Flash.zones = {
 Flash.pulang = {
 	active = false,
 	index = 1,
-	speedFinish = 110, -- batas kecepatan saat masuk jalur (Z di atas 1080)
-	speedJalan = 220,  -- batas kecepatan setelah lewat area finish
 	pts = {
 		P(-3526.614, 1411.461),
 		P(-3526.703, 1410.629),
@@ -3988,15 +3986,9 @@ function Flash.ikutiJalur(pos: Vector3, fwd: Vector3, speed: number): (Vector3?,
 		at = pts[i]
 	end
 
-	local limit = (here.Z > 1080) and r.speedFinish or r.speedJalan
-	-- Ada mobil di depan: pelankan supaya tidak menabrak
-	if lidarFrontMinDist < 80 then
-		limit = math.min(limit, math.max(20, lidarFrontMinDist * 2))
-	end
-
 	local dir = at - here
 	if dir.Magnitude < 1 then return nil, nil, nil end
-	return dir.Unit, limit, "FINISH -> JALAN UTAMA"
+	return dir.Unit, math.huge, "FINISH -> JALAN UTAMA"
 end
 
 -- Mengembalikan arah setir, batas kecepatan, dan nama zona kalau mobil ada di zona beton
@@ -4207,6 +4199,9 @@ function executeNoHesiActuation(
 	end
 	if routeSpeed then
 		nextSpeed = math.min(nextSpeed, routeSpeed)
+		if routeSpeed == math.huge then
+			nextSpeed = math.max(nextSpeed, egoForwardSpeed) -- di jalur finish: tidak pernah melambat
+		end
 		if routeDir then
 			moveDir = routeDir
 		end
@@ -4240,7 +4235,7 @@ function executeNoHesiActuation(
 	end
 
 	-- Infinity tanpa batas angka, tapi tahan diri hanya saat berbahaya
-	if Config.UnlimitedSpeed then
+	if Config.UnlimitedSpeed and routeSpeed ~= math.huge then
 		local limit = math.huge
 		if math.abs(roadCurvature) > 0.0006 then
 			limit = math.max(250, math.sqrt(Flash.cornerGrip / math.abs(roadCurvature)))
