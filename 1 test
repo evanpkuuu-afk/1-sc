@@ -3209,6 +3209,11 @@ local function findEarlyPreviewNpc(egoW: number, egoL: number): TrackedVehicle?
 	return bestInLane or bestAny
 end
 
+-- Mobil yang nempel tepat di belakang: tidak bisa ditabrak dengan maju/belok, jadi abaikan
+function Flash.isTailing(tr, egoW: number, egoL: number): boolean
+	return tr.dLong < -egoL * 0.35 and math.abs(tr.dLat) < (egoW + tr.width) * 0.5 + 0.5
+end
+
 local function isCutPathSafe(
 	candFrac: number,
 	egoSpeed: number,
@@ -3223,7 +3228,7 @@ local function isCutPathSafe(
 	local minClearDist = horizon
 
 	for _, tr in ipairs(activeTargets) do
-		if tr.model ~= ignoreModel and not isNpcClearedByWall(tr, egoL) and tr.dLong < horizon then
+		if tr.model ~= ignoreModel and not Flash.isTailing(tr, egoW, egoL) and not isNpcClearedByWall(tr, egoL) and tr.dLong < horizon then
 			local sCheck = math.max(0, tr.dLong)
 			local u = math.clamp(sCheck / cutDist, 0, 1)
 			local egoFracAtS = egoFrac + (candFrac - egoFrac) * quintic(u)
@@ -3853,6 +3858,62 @@ local function syncAC6HudValues(throttle: number, steerNorm: number)
 	end
 end
 
+-- Jalur lolos di titik beton, diambil dari rekaman titik player (Y diabaikan)
+local function P(x: number, z: number): Vector3
+	return Vector3.new(x, 0, z)
+end
+Flash.zones = {
+	{ name = "FINISH", speed = 90, pts = { P(-3505, 1420), P(-3530, 1320), P(-3548, 1240), P(-3551, 1200), P(-3551, 1175), P(-3553, 1130), P(-3549, 1080) } },
+	{ name = "BETON 2", speed = 110, pts = { P(-20397, -6250), P(-20405, -6100), P(-20420, -6010), P(-20422, -5980), P(-20416, -5945), P(-20408, -5880), P(-20406, -5750) } },
+	{ name = "BETON 1", speed = 90, pts = { P(-20960, -7409), P(-20860, -7330), P(-20775, -7225), P(-20757, -7182), P(-20740, -7163), P(-20712, -7112), P(-20660, -7030) } },
+}
+
+-- Mengembalikan arah setir, batas kecepatan, dan nama zona kalau mobil ada di zona beton
+function Flash.routeGuide(pos: Vector3, fwd: Vector3, speed: number): (Vector3?, number?, string?)
+	local here = P(pos.X, pos.Z)
+	for _, zone in ipairs(Flash.zones) do
+		local pts = zone.pts
+		local first = pts[1]
+		local startDir = (pts[2] - first).Unit
+		local before = (first - here):Dot(startDir) -- jarak menuju awal zona
+
+		local best, bestSeg, bestT = math.huge, 0, 0
+		for i = 1, #pts - 1 do
+			local ab = pts[i + 1] - pts[i]
+			local t = math.clamp((here - pts[i]):Dot(ab) / ab:Dot(ab), 0, 1)
+			local d = (here - (pts[i] + ab * t)).Magnitude
+			if d < best then
+				best, bestSeg, bestT = d, i, t
+			end
+		end
+
+		local inside = best < 80 and not (bestSeg == #pts - 1 and bestT >= 1)
+		local approaching = before > 0 and before < 900 and (first - here).Magnitude < before + 80
+		local dir = (pts[bestSeg + 1] - pts[bestSeg]).Unit
+		if approaching and fwd:Dot(startDir) > 0.7 then
+			-- Belum sampai zona: hanya kurangi kecepatan bertahap
+			return nil, zone.speed + before * 1.2, zone.name
+		elseif inside and fwd:Dot(dir) > 0.5 then
+			-- Titik bidik sekian stud di depan sepanjang jalur
+			local remain = math.clamp(speed * 0.3, 30, 60)
+			local at = pts[bestSeg]:Lerp(pts[bestSeg + 1], bestT)
+			for i = bestSeg + 1, #pts do
+				local step = (pts[i] - at).Magnitude
+				if step >= remain then
+					at = at:Lerp(pts[i], remain / step)
+					break
+				end
+				remain -= step
+				at = pts[i]
+			end
+			if (at - here).Magnitude > 1 then
+				return (at - here).Unit, zone.speed, zone.name
+			end
+		end
+	end
+	return nil, nil, nil
+end
+
 local function executeNoHesiActuation(
 	seat: VehicleSeat,
 	root: BasePart,
@@ -3952,6 +4013,11 @@ local function executeNoHesiActuation(
 		desiredFlatFwd = recoverDir
 		smoothedSteerAngle = 0
 	end
+	local routeDir, routeSpeed, routeName = Flash.routeGuide(root.Position, seatFwd, egoForwardSpeed)
+	if routeDir then
+		desiredFlatFwd = routeDir
+		smoothedSteerAngle = 0
+	end
 
 	local rightVec = desiredFlatFwd:Cross(smoothedRoadNormal)
 	if rightVec.Magnitude < 0.001 then
@@ -4003,6 +4069,13 @@ local function executeNoHesiActuation(
 		curVertY = math.min(curVertY, 5)
 		root.AssemblyAngularVelocity = Vector3.zero
 		throttleCmd = 1
+	end
+	if routeSpeed then
+		nextSpeed = math.min(nextSpeed, routeSpeed)
+		if routeDir then
+			moveDir = routeDir
+		end
+		statusText = "RUTE: " .. (routeName :: string)
 	end
 	Flash.lastSpeed = nextSpeed
 	local finalHoriz = moveDir * nextSpeed
@@ -4448,7 +4521,7 @@ local function evaluatePredictiveCutup(
     local function laneTTC(frac: number): number
         local first = HORIZON
         for _, tr in ipairs(activeTargets) do
-            if tr.model.Parent then
+            if tr.model.Parent and not Flash.isTailing(tr, egoW, egoL) then
                 -- Gerak relatif memanjang: |dLong + rv*t| < halfLong
                 local rv = tr.vLong - speed
                 local halfLong = (egoL + tr.length) * 0.5 + (Config.DrivingStyle == "NO_HESI" and 1.5 or 5.0)
