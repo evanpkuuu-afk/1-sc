@@ -28,6 +28,8 @@ local CONFIG = {
 	MaxTreeItems = 450,
 	TeleportThreshold = 50,
 	VelocityThreshold = 110, -- Deteksi dorongan/knockback/fling dari map
+	SelfPositionInterval = 0.3, -- Interval scan posisi karakter sendiri
+	OtherPositionInterval = 0.3, -- Interval scan posisi player lain
 	CooldownSeconds = 0.8,   -- Cegah spam event berulang per kunci
 	BlacklistClasses = {
 		AudioPlayer = true, Wire = true, NoCollisionConstraint = true,
@@ -52,6 +54,8 @@ local Filters = {
 	Player = true,    -- Tool, Humanoid stat, Health, Seat, Animasi, Teleport/Fisika
 	Interact = true,  -- ProximityPrompt & ClickDetector
 	World = true,     -- Lighting, Sound, Camera
+	SelfPosition = true,  -- Scanner koordinat karakter LocalPlayer
+	OtherPosition = false, -- Scanner koordinat player lain (default OFF)
 }
 
 local State = {
@@ -175,7 +179,7 @@ ToggleStroke.Thickness = 1.5
 -- Panel Menu Utama
 local MenuPanel = Instance.new("Frame")
 MenuPanel.Name = "MenuPanel"
-MenuPanel.Size = UDim2.new(0, 368, 0, 340)
+MenuPanel.Size = UDim2.new(0, 368, 0, 390)
 MenuPanel.Position = UDim2.new(0, 14, 0, 54)
 MenuPanel.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
 MenuPanel.BorderSizePixel = 0
@@ -244,7 +248,7 @@ local CopyBtn  = makeBtn(ControlRow, "📋 COPY AI LOG", Color3.fromRGB(48, 110,
 -- Baris 2 & 3: Tombol Filter Kategori (7 Kategori Lengkap)
 local FilterRow1 = Instance.new("Frame", MenuPanel)
 FilterRow1.Size = UDim2.new(1, -16, 0, 24)
-FilterRow1.Position = UDim2.new(0, 8, 0, 74)
+FilterRow1.Position = UDim2.new(0, 8, 0, 106)
 FilterRow1.BackgroundTransparency = 1
 local FL1 = Instance.new("UIListLayout", FilterRow1)
 FL1.FillDirection = Enum.FillDirection.Horizontal
@@ -253,7 +257,7 @@ FL1.HorizontalAlignment = Enum.HorizontalAlignment.Center
 
 local FilterRow2 = Instance.new("Frame", MenuPanel)
 FilterRow2.Size = UDim2.new(1, -16, 0, 24)
-FilterRow2.Position = UDim2.new(0, 8, 0, 102)
+FilterRow2.Position = UDim2.new(0, 8, 0, 134)
 FilterRow2.BackgroundTransparency = 1
 local FL2 = Instance.new("UIListLayout", FilterRow2)
 FL2.FillDirection = Enum.FillDirection.Horizontal
@@ -279,10 +283,51 @@ makeFilterToggle(FilterRow2, "Player", "Player/Anim", 112)
 makeFilterToggle(FilterRow2, "Interact", "Interact", 112)
 makeFilterToggle(FilterRow2, "World", "World/SFX", 112)
 
+-- Pengaturan scanner posisi (terpisah dari filter Player/Anim)
+local PositionRow = Instance.new("Frame", MenuPanel)
+PositionRow.Size = UDim2.new(1, -16, 0, 24)
+PositionRow.Position = UDim2.new(0, 8, 0, 162)
+PositionRow.BackgroundTransparency = 1
+local PositionLayout = Instance.new("UIListLayout", PositionRow)
+PositionLayout.FillDirection = Enum.FillDirection.Horizontal
+PositionLayout.Padding = UDim.new(0, 6)
+PositionLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function makePositionToggle(key, label, width)
+	local btn = makeBtn(PositionRow, "", Color3.fromRGB(45, 95, 70), width, 22)
+	btn.TextSize = 10
+	local function refresh()
+		local enabled = Filters[key]
+		btn.Text = (enabled and "✔ " or "✖ ") .. label
+		btn.BackgroundColor3 = enabled and Color3.fromRGB(45, 95, 70) or Color3.fromRGB(60, 62, 70)
+	end
+	btn.MouseButton1Click:Connect(function()
+		Filters[key] = not Filters[key]
+		refresh()
+	end)
+	refresh()
+end
+
+makePositionToggle("SelfPosition", "SELF POSITION", 158)
+makePositionToggle("OtherPosition", "OTHER PLAYERS", 158)
+
+-- Tab utama: PENGATURAN dan INFORMASI
+local TabRow = Instance.new("Frame", MenuPanel)
+TabRow.Size = UDim2.new(1, -16, 0, 26)
+TabRow.Position = UDim2.new(0, 8, 0, 74)
+TabRow.BackgroundTransparency = 1
+local TabLayout = Instance.new("UIListLayout", TabRow)
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.Padding = UDim.new(0, 8)
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local SettingsTabBtn = makeBtn(TabRow, "⚙ PENGATURAN", Color3.fromRGB(48, 110, 210), 166, 26)
+local InfoTabBtn = makeBtn(TabRow, "ⓘ INFORMASI", Color3.fromRGB(45, 52, 66), 166, 26)
+
 -- Kotak Pratinjau Log Langsung (Live Preview)
 local PreviewFrame = Instance.new("ScrollingFrame", MenuPanel)
-PreviewFrame.Size = UDim2.new(1, -16, 1, -138)
-PreviewFrame.Position = UDim2.new(0, 8, 0, 130)
+PreviewFrame.Size = UDim2.new(1, -16, 1, -200)
+PreviewFrame.Position = UDim2.new(0, 8, 0, 192)
 PreviewFrame.BackgroundColor3 = Color3.fromRGB(12, 14, 18)
 PreviewFrame.BorderSizePixel = 0
 PreviewFrame.ScrollBarThickness = 5
@@ -302,6 +347,81 @@ PreviewText.TextXAlignment = Enum.TextXAlignment.Left
 PreviewText.TextYAlignment = Enum.TextYAlignment.Top
 PreviewText.TextWrapped = true
 PreviewText.Text = "-- Tekan [▶ PLAY] untuk mulai merekam seluruh aktivitas map --"
+
+-- Halaman informasi terpisah dari pengaturan
+local InfoFrame = Instance.new("ScrollingFrame", MenuPanel)
+InfoFrame.Name = "FeatureInformation"
+InfoFrame.Size = UDim2.new(1, -16, 1, -122)
+InfoFrame.Position = UDim2.new(0, 8, 0, 106)
+InfoFrame.BackgroundColor3 = Color3.fromRGB(12, 14, 18)
+InfoFrame.BorderSizePixel = 0
+InfoFrame.ScrollBarThickness = 5
+InfoFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+InfoFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+InfoFrame.Visible = false
+Instance.new("UICorner", InfoFrame).CornerRadius = UDim.new(0, 6)
+
+local InfoText = Instance.new("TextLabel", InfoFrame)
+InfoText.Size = UDim2.new(1, -16, 0, 0)
+InfoText.Position = UDim2.new(0, 8, 0, 8)
+InfoText.AutomaticSize = Enum.AutomaticSize.Y
+InfoText.BackgroundTransparency = 1
+InfoText.TextColor3 = Color3.fromRGB(205, 215, 230)
+InfoText.Font = Enum.Font.Gotham
+InfoText.TextSize = 11
+InfoText.TextXAlignment = Enum.TextXAlignment.Left
+InfoText.TextYAlignment = Enum.TextYAlignment.Top
+InfoText.TextWrapped = true
+InfoText.Text = [=[
+AI GAMEPLAY RECORDER — PANDUAN FITUR
+
+1. KONTROL REKAMAN
+▶ PLAY: mulai merekam event yang aktif.
+⏸ PAUSE: menghentikan sementara dan melepas listener rekaman.
+🗑 CLEAR: menghapus log dan statistik sesi saat ini.
+📋 COPY AI LOG: menyusun laporan berisi kronologi dan hasil deep scan untuk disalin.
+
+2. FILTER PEMANTAUAN
+REMOTES: mencatat RemoteEvent/UnreliableRemoteEvent yang diterima dan, jika hook diaktifkan, panggilan keluar yang terdeteksi.
+VAL/ATTR: memantau perubahan ValueObject, Attribute, leaderstats, dan Team.
+OBJECTS: mencatat objek penting yang muncul atau dihapus di Workspace.
+UI/CHAT: memantau perubahan UI tertentu, teks notifikasi, dan pesan chat yang diterima client.
+PLAYER/ANIM: memantau perubahan Health dan statistik Humanoid, Tool, Seat, animasi, serta objek fisika karakter sendiri.
+INTERACT: mencatat ProximityPrompt yang tampil/digunakan dan ClickDetector yang diklik.
+WORLD/SFX: memantau perubahan Lighting, Sound, dan properti kamera.
+
+3. POSITION SCANNER TERPISAH
+SELF POSITION: merekam koordinat karakter kamu sendiri (X, Y, Z).
+OTHER PLAYERS: merekam koordinat karakter player lain, dengan nama masing-masing sebagai sumber log.
+Kedua scanner memiliki sakelar ON/OFF sendiri dan interval bawaan 0,3 detik. OTHER PLAYERS secara default OFF.
+Catatan: posisi player lain hanya terbaca jika karakter dan HumanoidRootPart-nya direplikasi/tersedia di client.
+
+4. DETEKSI GERAK
+Teleport: menandai perpindahan posisi yang melewati ambang TeleportThreshold.
+Velocity: menandai kecepatan gerak tinggi yang melewati VelocityThreshold.
+
+5. DEEP SCAN & LAPORAN
+Saat laporan dibuat, scanner menginventarisasi objek yang dapat diakses client, termasuk Remote/Module, interaksi, ValueObject, Attributes, struktur Model/Folder/ScreenGui, serta informasi pemain dan dunia. Hasil dibatasi oleh konfigurasi batas scan dan batas daftar masing-masing.
+
+6. MATEMATIKA & ANALISIS
+Modul tambahan menyediakan perhitungan statistik/kinematika dan analisis event dari data yang berhasil direkam. Hasil analisis bergantung pada data yang tersedia; ini bukan perekam server dan tidak menjamin semua aktivitas internal game terlihat dari client.
+
+TIPS
+Aktifkan hanya kategori yang diperlukan agar log lebih mudah dibaca. Gunakan SELF POSITION untuk perjalanan karakter sendiri; aktifkan OTHER PLAYERS hanya saat memang perlu merekam pemain lain.
+]=]
+
+local function showMainTab(tab)
+    local isInfo = tab == "Info"
+    InfoFrame.Visible = isInfo
+    PreviewFrame.Visible = not isInfo
+    FilterRow1.Visible = not isInfo
+    FilterRow2.Visible = not isInfo
+    PositionRow.Visible = not isInfo
+    SettingsTabBtn.BackgroundColor3 = not isInfo and Color3.fromRGB(48, 110, 210) or Color3.fromRGB(45, 52, 66)
+    InfoTabBtn.BackgroundColor3 = isInfo and Color3.fromRGB(48, 110, 210) or Color3.fromRGB(45, 52, 66)
+end
+SettingsTabBtn.MouseButton1Click:Connect(function() showMainTab("Settings") end)
+InfoTabBtn.MouseButton1Click:Connect(function() showMainTab("Info") end)
 
 -- Fungsi Buka/Tutup Menu
 local function setMenuVisible(visible)
@@ -2010,3 +2130,58 @@ print("[AI-RECORDER] v3.1 aktif | Hotkey: RightControl = menu, F8 = rekam/jeda")
 -- ==========================================
 -- AKHIR KODE v3.1 | TOTAL 2000 BARIS
 -- ==========================================
+
+
+-- ==========================================
+-- 12. SCANNER POSISI TERPISAH: SELF & PLAYER LAIN
+-- ==========================================
+local PositionScanner = {
+    SelfAcc = 0,
+    OtherAcc = 0,
+}
+
+RunService.Heartbeat:Connect(function(dt)
+    if not State.Recording then
+        PositionScanner.SelfAcc = 0
+        PositionScanner.OtherAcc = 0
+        return
+    end
+
+    -- A. Posisi karakter sendiri (LocalPlayer)
+    if Filters.SelfPosition then
+        PositionScanner.SelfAcc = PositionScanner.SelfAcc + dt
+        if PositionScanner.SelfAcc >= CONFIG.SelfPositionInterval then
+            PositionScanner.SelfAcc = PositionScanner.SelfAcc - CONFIG.SelfPositionInterval
+            local char = LocalPlayer.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local p = hrp.Position
+                recordEvent("POSITION_SELF", LocalPlayer.Name,
+                    string.format("X=%.3f | Y=%.3f | Z=%.3f", p.X, p.Y, p.Z))
+            end
+        end
+    else
+        PositionScanner.SelfAcc = 0
+    end
+
+    -- B. Posisi semua player lain, tiap player diberi nama sumber tersendiri
+    if Filters.OtherPosition then
+        PositionScanner.OtherAcc = PositionScanner.OtherAcc + dt
+        if PositionScanner.OtherAcc >= CONFIG.OtherPositionInterval then
+            PositionScanner.OtherAcc = PositionScanner.OtherAcc - CONFIG.OtherPositionInterval
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= LocalPlayer then
+                    local char = player.Character
+                    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                    if hrp then
+                        local p = hrp.Position
+                        recordEvent("POSITION_OTHER", player.Name,
+                            string.format("X=%.3f | Y=%.3f | Z=%.3f", p.X, p.Y, p.Z))
+                    end
+                end
+            end
+        end
+    else
+        PositionScanner.OtherAcc = 0
+    end
+end)
