@@ -2185,3 +2185,53 @@ RunService.Heartbeat:Connect(function(dt)
         PositionScanner.OtherAcc = 0
     end
 end)
+-- ==========================================
+-- 13. SIMPAN LOG KE FILE TXT
+-- ==========================================
+do
+	local LIMIT = 3000
+	local forceFile, busy = false, false
+	local realCopy = setclipboard or toclipboard
+
+	local SaveBtn = makeBtn(MathBtnRow, "⬇ SAVE TXT", Color3.fromRGB(40, 130, 120), 90, 26)
+
+	local function saveTxt(text)
+		local name = string.format("AIRecorder_%s_%s.txt", tostring(game.PlaceId), os.date("%Y%m%d_%H%M%S"))
+		local ok = type(writefile) == "function" and pcall(writefile, name, text)
+		if ok then
+			PreviewText.Text = "File tersimpan: " .. name .. "\nCek folder workspace executor."
+		else
+			PreviewText.Text = "Gagal membuat file. Log dicetak di F9."
+			local lines = string.split(text, "\n")
+			for i = 1, #lines, 50 do
+				print(table.concat(lines, "\n", i, math.min(i + 49, #lines)))
+				task.wait()
+			end
+		end
+	end
+
+	-- Semua penyalinan lewat sini: log besar otomatis jadi file
+	setclipboard = function(text)
+		local isFullLog = string.sub(text, 1, 18) == "=== AI GAMEPLAY RE"
+		if isFullLog and (forceFile or #State.Events > LIMIT or not realCopy) then
+			saveTxt(text)
+		elseif realCopy then
+			realCopy(text)
+		else
+			print(text)
+		end
+	end
+
+	SaveBtn.MouseButton1Click:Connect(function()
+		if busy then return end
+		busy, forceFile = true, true
+		SaveBtn.Text = "⏳ SCAN..."
+		pauseRecording()
+		local ok, err = pcall(generateAIReport)
+		if not ok then warn("[AI-RECORDER] Gagal ekspor: " .. tostring(err)) end
+		SaveBtn.Text = ok and "✔ SELESAI" or "✖ ERROR"
+		task.wait(1.5)
+		SaveBtn.Text = "⬇ SAVE TXT"
+		busy, forceFile = false, false
+	end)
+end
