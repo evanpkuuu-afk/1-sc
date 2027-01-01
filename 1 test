@@ -1028,7 +1028,7 @@ for i = 1, 14 do
 	bb.Size = UDim2.fromOffset(158, 34)
 	bb.StudsOffset = Vector3.new(0, 6.5, 0)
 	bb.AlwaysOnTop = true
-	bb.MaxDistance = 280
+	bb.MaxDistance = 3000
 	bb.Enabled = false
 	bb.Parent = visualsFolder
 
@@ -1743,7 +1743,7 @@ local function updateVehicleTrackers(
 			local dLat = rel:Dot(roadRight)
 
 			-- Cakupan 360°: dari -85st di belakang sampai lookahead+90st di depan
-			if dLong > -120 and dLong < lookahead + 120 and math.abs(dLat - (Flash.curve(dLong))) < 110 then
+			if dLong > -120 and dLong < lookahead + 120 and math.abs(dLat - (Flash.curve(dLong))) < 110 + math.max(0, dLong - 400) * 0.25 then
 				local prim = mdl.PrimaryPart or mdl:FindFirstChildWhichIsA("BasePart", true)
 				local physVel = prim and prim.AssemblyLinearVelocity or Vector3.zero
 				local dt = now - tr.lastUpdate
@@ -4731,7 +4731,7 @@ Flash.foton = { pick = nil, ring = {}, echo = {} }
 for i = 1, 48 do
 	Flash.foton.ring[i] = makeVisualPart("FSD_FotonRing_" .. i, Color3.fromRGB(190, 120, 255), Enum.Material.Neon)
 end
-for i = 1, 16 do
+for i = 1, 64 do
 	Flash.foton.echo[i] = makeVisualPart("FSD_FotonEcho_" .. i, Color3.fromRGB(255, 80, 100), Enum.Material.Neon)
 end
 
@@ -4775,9 +4775,15 @@ end
 -- Pengaman di atas planner lama: hanya ganti lajur kalau pilihannya jelas lebih aman
 function Flash.fotonPlan(frac: number, egoFrac: number, speed: number, egoW: number, egoL: number): (number, string)
 	local planned = Flash.fotonTime(frac, speed, egoW, egoL)
-	if planned >= 2.5 then
+	local count, far = 0, 0
+	for _, tr in ipairs(activeTargets) do
+		count += 1
+		far = math.max(far, tr.dLong)
+	end
+	local info = string.format(" | %d NPC, terjauh %d", count, math.floor(far))
+	if planned >= 999.0 then
 		Flash.foton.pick = nil
-		return frac, string.format("FOTON: JALUR AMAN %.1f dtk", planned)
+		return frac, string.format("FOTON: JALUR AMAN %.1f dtk", planned) .. info
 	end
 	local bestFrac, bestTime, bestScore = frac, planned, planned - 0.8 * math.abs(frac - egoFrac)
 	for i = 0, 10 do
@@ -4793,10 +4799,10 @@ function Flash.fotonPlan(frac: number, egoFrac: number, speed: number, egoW: num
 	end
 	if bestTime < planned + 0.6 then
 		Flash.foton.pick = nil
-		return frac, string.format("FOTON: WASPADA %.1f dtk", planned)
+		return frac, string.format("FOTON: WASPADA %.1f dtk", planned) .. info
 	end
 	Flash.foton.pick = bestFrac
-	return bestFrac, string.format("FOTON: LAJUR %d%% (%.1f dtk)", math.floor(bestFrac * 100), bestTime)
+	return bestFrac, string.format("FOTON: LAJUR %d%% (%.1f dtk)", math.floor(bestFrac * 100), bestTime) .. info
 end
 
 -- Cincin pulsa yang melebar + tiang gema di tiap kendaraan (merah = mendekat, biru = menjauh)
@@ -4820,12 +4826,13 @@ function Flash.drawFoton(egoPos: Vector3, speed: number)
 	local n = 0
 	for _, tr in ipairs(activeTargets) do
 		local dist = (tr.pos - egoPos).Magnitude
-		if dist < 170 and n < #Flash.foton.echo then
+		if n < #Flash.foton.echo then
 			n += 1
 			local part = Flash.foton.echo[n]
 			local hit = math.clamp(1 - math.abs(dist - radius) / 30, 0, 1)
-			local height = 4 + hit * 5
-			part.Size = Vector3.new(0.5, height, 0.5)
+			local height = 4 + hit * 5 + dist / 60 -- makin jauh makin tinggi agar terlihat
+			local thick = math.clamp(dist / 300, 0.5, 5)
+			part.Size = Vector3.new(thick, height, thick)
 			part.CFrame = CFrame.new(tr.pos + Vector3.new(0, 4 + height * 0.5, 0))
 			part.Color = (speed - tr.vLong > 0) and Color3.fromRGB(255, 75, 95) or Color3.fromRGB(80, 160, 255)
 			part.Transparency = 0.55 - hit * 0.45
@@ -4886,7 +4893,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 	local horizVel = Vector3.new(curVel.X, 0, curVel.Z)
 	local egoSpeedAlongRoad = horizVel:Dot(roadFwd)
 	local egoForwardSpeed = (egoSpeedAlongRoad >= -1) and horizVel.Magnitude or 0
-	local lookahead = math.clamp(math.max(egoForwardSpeed, 45) * 4.8, 300, 1200)
+	local lookahead = 3000 -- jangkauan deteksi NPC ke depan (stud)
 
 	registryAccum += dt
 	if registryAccum >= 0.12 then
