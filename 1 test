@@ -4720,12 +4720,115 @@ function Flash.drawRoadRadar(egoPos: Vector3, fwd: Vector3, egoW: number, speed:
 end
 
 -- ========================================================================
--- APEX 4D PREDICTIVE RADAR (simulasi dari data posisi Roblox, bukan radar fisik)
+-- PERENCANA BERLAPIS: cari rangkaian pindah lajur 3 detik ke depan
+-- ========================================================================
+Flash.planLanes = 11     -- jumlah posisi lajur yang diperiksa
+Flash.planStep = 0.12    -- detik per langkah
+Flash.planDepth = 25     -- 25 x 0.12 = 3 detik
+Flash.latRate = 45       -- stud/detik geser samping yang realistis (turunkan kalau mobil telat belok)
+Flash.planLast = 0.5
+
+function Flash.planPath(speed: number, egoW: number, egoL: number, margin: number): (number, number)
+	local N, dt, depth = Flash.planLanes, Flash.planStep, Flash.planDepth
+
+	-- 1. Petakan posisi mana yang terisi mobil pada tiap waktu
+	local laneX: { { number } } = {}
+	local blocked: { { boolean } } = {}
+	for k = 0, depth do
+		local travel = speed * dt * k
+		local shift = (Flash.curve(travel))
+		laneX[k], blocked[k] = {}, {}
+		for l = 1, N do
+			laneX[k][l] = sampleLaneX((l - 1) / (N - 1), travel, egoW) - shift
+		end
+	end
+	for _, tr in ipairs(activeTargets) do
+		if tr.model.Parent and not Flash.isTailing(tr, egoW, egoL) then
+			local shift, slope = Flash.curve(tr.dLong)
+			local offset = tr.dLat - shift
+			local slide = math.clamp(tr.vLat - tr.vLong * slope, -30, 30)
+			local rv = tr.vLong - speed
+			-- ditambah setengah jarak per langkah supaya mobil tidak "terlompati"
+			local halfLong = (egoL + tr.length) * 0.5 + 2 + math.abs(rv) * dt * 0.5
+			local halfWide = (egoW + tr.width) * 0.5 + margin
+			for k = 0, depth do
+				local t = dt * k
+				if math.abs(tr.dLong + rv * t) < halfLong then
+					local npcX = offset + slide * math.min(t, 1.2)
+					for l = 1, N do
+						if math.abs(npcX - laneX[k][l]) < halfWide then
+							blocked[k][l] = true
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- 2. Telusuri semua jalur yang bisa dicapai, simpan yang paling murah
+	local spacing = math.max(1, math.abs(laneX[0][N] - laneX[0][1]) / (N - 1))
+	local maxHop = math.max(1, math.floor(Flash.latRate * dt / spacing))
+	local start = math.clamp(math.floor(getCurrentEgoFrac() * (N - 1) + 0.5) + 1, 1, N)
+	local last = math.floor(Flash.planLast * (N - 1) + 0.5) + 1
+
+	local cost: { { number } } = { [0] = { [start] = 0 } }
+	local parent: { { number } } = {}
+	local deepest = 0
+	for k = 1, depth do
+		cost[k], parent[k] = {}, {}
+		local alive = false
+		for l = 1, N do
+			local c = cost[k - 1][l]
+			if c then
+				for n = math.max(1, l - maxHop), math.min(N, l + maxHop) do
+					local free = not blocked[k][n]
+					for m = math.min(l, n), math.max(l, n) do
+						if m ~= l and blocked[k][m] then
+							free = false
+						end
+					end
+					if free then
+						local total = c + math.abs(n - l) + math.abs(n - last) * 0.03
+						if not cost[k][n] or total < cost[k][n] then
+							cost[k][n], parent[k][n] = total, l
+							alive = true
+						end
+					end
+				end
+			end
+		end
+		if not alive then
+			break
+		end
+		deepest = k
+	end
+
+	if deepest == 0 then
+		return Flash.planLast, 0
+	end
+
+	-- 3. Ambil ujung terbaik lalu mundur ke langkah awal
+	local best, bestCost = start, math.huge
+	for l = 1, N do
+		local c = cost[deepest][l]
+		if c and c < bestCost then
+			best, bestCost = l, c
+		end
+	end
+	local aim = math.min(3, deepest)
+	for k = deepest, aim + 1, -1 do
+		best = parent[k][best]
+	end
+	return (best - 1) / (N - 1), deepest * dt
+end
+
+-- ========================================================================
+-- APEX 4D RADAR V16 (simulasi dari data posisi Roblox, bukan radar fisik)
 -- ========================================================================
 Flash.apex = {
-	enabled = true,   -- matikan lewat tombol di panel
+	enabled = false,  -- false = pantau saja, cara nyetir tidak berubah
 	allowBrake = true, -- rem hanya jika SEMUA lintasan konflik
-	horizon = 2.5, step = 0.1, latRate = 45, margin = 1.5,
+	horizon = 2.5, step = 0.1, minStep = 0.005, precision = 0.0001, latRate = 45, margin = 1.5,
 	safeTTC = 1.4, brakeTTC = 0.6, staleTime = 1.5, holdTime = 0.25,
 	tracks = {}, nextId = 0, count = 0,
 	choice = nil, choiceAt = 0, ttc = 99, sep = 99, status = "SIAP",
@@ -4745,7 +4848,18 @@ Flash.apex = {
 				t = { id = A.nextId }
 				A.tracks[tr.model] = t
 			end
-			t.pos, t.vel, t.acc, t.seen = tr.pos, tr.vel, tr.acc, now
+			-- Filter alfa-beta (bentuk sederhana Kalman) + nilai keyakinan
+			local dt = math.clamp(now - (t.seen or now), 1 / 240, 0.5)
+			local guess = t.pos and (t.pos + t.vel * dt)
+			local err = guess and (tr.pos - guess)
+			if not err or err.Magnitude > 40 then -- baru muncul / respawn
+				t.pos, t.vel, t.conf = tr.pos, tr.vel, 0.2
+			else
+				t.pos = guess + err * 0.6
+				t.vel = (t.vel + err * (0.15 / dt)):Lerp(tr.vel, 0.5)
+				t.conf += (math.clamp(1 - err.Magnitude / 8, 0, 1) - t.conf) * 0.1
+			end
+			t.acc, t.seen = tr.acc, now
 			t.width, t.length, t.isPlayer = tr.width, tr.length, tr.isPlayer
 		end
 		local list = {}
@@ -4782,22 +4896,41 @@ Flash.apex = {
 		for _, t in ipairs(list) do
 			local halfS = (egoL + t.length) * 0.5 + 3
 			local halfD = (egoW + t.width) * 0.5 + A.margin
-			for k = 0, math.floor(A.horizon / A.step) do
-				local tm = k * A.step
+			local side = math.sign(x)
+			local behind = t.s < -halfS * 0.5 and math.abs(t.d) < halfD -- menempel di belakang, diabaikan
+			local function gaps(tm: number): (number, number)
 				local s = t.s + (t.vs - speed) * tm + 0.5 * t.as * math.min(tm, 1) ^ 2
 				local d = t.d + t.vd * math.min(tm, 1.2)
-				local ego = math.sign(x) * math.min(math.abs(x), A.latRate * tm)
-				local gapS = math.abs(s) - halfS - math.abs(t.vs - speed) * A.step * 0.5
-				local gapD = math.abs(d - ego) - halfD
-				local gap = math.max(gapS, gapD)
-				sep = math.min(sep, gap)
-				-- mobil yang sudah menempel di belakang kita bukan urusan manuver ke depan
-				if gapS < 0 and gapD < 0 and not (t.s < -halfS * 0.5 and math.abs(t.d) < halfD) then
-					if tm < ttc then
-						ttc, cause = tm, t
+				local ego = side * math.min(math.abs(x), A.latRate * tm)
+				-- dua kemungkinan: NPC lanjut memotong, atau tetap di lajurnya
+				return math.abs(s) - halfS, math.min(math.abs(d - ego), math.abs(t.d - ego)) - halfD
+			end
+			-- batas kecepatan saling mendekat, untuk menentukan lompatan waktu yang aman
+			local closeS = math.abs(t.vs - speed) + math.abs(t.as) + 1
+			local closeD = A.latRate + math.abs(t.vd)
+			local tm, free = 0, 0
+			while tm <= A.horizon do
+				local gapS, gapD = gaps(tm)
+				sep = math.min(sep, math.max(gapS, gapD))
+				if gapS < 0 and gapD < 0 and not behind then
+					-- persempit waktu tabrakan sampai teliti 0,1 milidetik
+					local lo, hi = free, tm
+					while hi - lo > A.precision do
+						local mid = (lo + hi) * 0.5
+						local mS, mD = gaps(mid)
+						if mS < 0 and mD < 0 then
+							hi = mid
+						else
+							lo = mid
+						end
+					end
+					if hi < ttc then
+						ttc, cause = hi, t
 					end
 					break
 				end
+				free = tm
+				tm += math.clamp(math.max(gapS / closeS, gapD / closeD), A.minStep, A.step)
 			end
 		end
 		return ttc, sep, cause
@@ -4871,11 +5004,11 @@ Flash.apex = {
 	end
 	local panel = new("Frame", screenGui, { Name = "ApexPanel", Size = UDim2.fromOffset(190, 300), Position = UDim2.new(1, -200, 0, 60), BackgroundColor3 = Color3.fromRGB(10, 14, 22), BackgroundTransparency = 0.15, Active = true, Draggable = true })
 	addCorner(panel, 8)
-	local button = new("TextButton", panel, { Size = UDim2.new(1, -12, 0, 22), Position = UDim2.fromOffset(6, 6), Text = "APEX RADAR: ON", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = Color3.fromRGB(24, 70, 90) })
+	local button = new("TextButton", panel, { Size = UDim2.new(1, -12, 0, 22), Position = UDim2.fromOffset(6, 6), Text = "APEX V16: PANTAU SAJA", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = Color3.fromRGB(24, 70, 90) })
 	addCorner(button, 5)
 	button.Activated:Connect(function()
 		A.enabled = not A.enabled
-		button.Text = "APEX RADAR: " .. (A.enabled and "ON" or "OFF (pantau saja)")
+		button.Text = "APEX V16: " .. (A.enabled and "IKUT KONTROL" or "PANTAU SAJA")
 	end)
 	local scope = new("Frame", panel, { Size = UDim2.fromOffset(130, 130), Position = UDim2.fromOffset(30, 34), BackgroundColor3 = Color3.fromRGB(16, 30, 42) })
 	addCorner(scope, 65)
@@ -4907,12 +5040,12 @@ Flash.apex = {
 		end
 		local rows = {
 			string.format("NPC %d | %.0f Hz | rem %.0f%%", A.count, A.hz, 100 * A.brakeFrames / math.max(1, A.frames)),
-			string.format("%s | TTC %s", A.status, A.ttc < 99 and string.format("%.1fs", A.ttc) or "-"),
+			string.format("%s | TTC %s", A.status, A.ttc < 99 and string.format("%.4fs", A.ttc) or "-"),
 			string.format("CPA %.1f | KIRI %s KANAN %s", A.sep, A.left and "OK" or "X", A.right and "OK" or "X"),
 		}
 		for i = 1, math.min(4, #list) do
 			local t = list[i]
-			table.insert(rows, string.format("#%d %s %.0fst\n   rel %+.0f%s%s", t.id, t.sector, t.dist, t.vs - speed, t.changing and " PINDAH" or "", t.coast and " (prediksi)" or ""))
+			table.insert(rows, string.format("#%d %s %s %.0fst\n   rel %+.0f yakin %.0f%%%s%s", t.id, t.isPlayer and "PEMAIN" or "NPC", t.sector, t.dist, t.vs - speed, t.conf * 100, t.changing and " PINDAH" or "", t.coast and " (prediksi)" or ""))
 		end
 		info.Text = table.concat(rows, "\n")
 	end
@@ -4923,7 +5056,8 @@ local markaScanAccum = 1.0
 local roadScanAccum = 1.0
 local uiAccum = 0.0
 
-RunService.Heartbeat:Connect(function(dt: number)
+if shared.TeslaConn then shared.TeslaConn:Disconnect() end -- cegah loop ganda saat dijalankan ulang
+shared.TeslaConn = RunService.Heartbeat:Connect(function(dt: number)
 	local seat, carModel, root = getEgoVehicle()
 	if not seat or not root then
 		cleanupActuator()
@@ -5037,6 +5171,28 @@ RunService.Heartbeat:Connect(function(dt: number)
         end
     end
 
+	-- Perencana berlapis punya keputusan akhir soal lajur (kecepatan tidak diubah)
+	if Config.Enabled and manualSteer == 0 and egoForwardSpeed > 24 then
+		local frac, survive = Flash.planPath(egoForwardSpeed, cachedEgoW, cachedEgoL, 1.2)
+		if survive < 2.4 then
+			-- Padat: coba lagi dengan jarak samping lebih tipis
+			local tightFrac, tightSurvive = Flash.planPath(egoForwardSpeed, cachedEgoW, cachedEgoL, 0.3)
+			if tightSurvive > survive then
+				frac, survive = tightFrac, tightSurvive
+			end
+		end
+		if survive > 0 then
+			Flash.planLast = frac
+			targetFrac = frac
+			primaryTargetFrac = frac
+			committedTargetFrac = frac
+			primaryIsCutting = math.abs(frac - getCurrentEgoFrac()) > 0.04
+			primaryIsBlocked = false
+			primaryBlockerDist = 1000
+			decision = string.format("RENCANA AMAN %.1f dtk", survive)
+		end
+	end
+
 	-- Tanpa rem: semua perintah rem otomatis diganti gas penuh
 	if Flash.noBrake and Config.DrivingStyle == "NO_HESI" and manualSteer == 0 and throttleCmd < 1
 		and egoForwardSpeed < getConfiguredTargetSpeed() then
@@ -5054,7 +5210,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 		end
 	end
 
-	-- APEX: veto lintasan berbahaya (dijalankan setelah mode tanpa rem)
+	-- APEX V16: memantau; ikut mengontrol hanya jika tombolnya diaktifkan
 	if manualSteer == 0 then
 		local apexNote: string?
 		targetFrac, throttleCmd, apexNote = Flash.apex.plan(egoPos, seatFwd, seatRight, egoForwardSpeed, cachedEgoW, cachedEgoL, targetFrac, throttleCmd)
