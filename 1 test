@@ -1350,6 +1350,11 @@ local function refreshButtons()
 	modeBtn.Text = (Config.Mode == "SIDE_FARM") and "MODE 2: SIDE-BY-SIDE FARM [ON]" or "MODE 1: DRIVE / OVERTAKE"
 	modeBtn.BackgroundColor3 = (Config.Mode == "SIDE_FARM") and Color3.fromRGB(32, 105, 72) or Color3.fromRGB(28, 68, 88)
 	modeBtn.TextColor3 = (Config.Mode == "SIDE_FARM") and Color3.fromRGB(155, 255, 190) or Color3.fromRGB(145, 230, 255)
+	if Config.Mode == "FOTON" then
+		modeBtn.Text = "MODE 3: FOTON 4D [ON]"
+		modeBtn.BackgroundColor3 = Color3.fromRGB(78, 40, 120)
+		modeBtn.TextColor3 = Color3.fromRGB(225, 195, 255)
+	end
 	if Config.DrivingStyle == "NO_HESI" then
 		styleBtn.BackgroundColor3 = Color3.fromRGB(88, 32, 24)
 		styleBtn.TextColor3 = Color3.fromRGB(255, 175, 95)
@@ -1388,7 +1393,7 @@ toggleBtn.MouseButton1Click:Connect(function()
 end)
 
 modeBtn.MouseButton1Click:Connect(function()
-	Config.Mode = (Config.Mode == "DRIVE") and "SIDE_FARM" or "DRIVE"
+	Config.Mode = (Config.Mode == "DRIVE") and "SIDE_FARM" or ((Config.Mode == "SIDE_FARM") and "FOTON" or "DRIVE")
 	sideFarmTargetModel = nil
 	sideFarmSide = 0
 	speedTargetOverride = nil
@@ -4720,349 +4725,129 @@ function Flash.drawRoadRadar(egoPos: Vector3, fwd: Vector3, egoW: number, speed:
 end
 
 -- ========================================================================
--- PERENCANA BERLAPIS: cari rangkaian pindah lajur 3 detik ke depan
+-- MODE 3: FOTON 4D (jarak + arah + tinggi + kecepatan mendekat)
 -- ========================================================================
-Flash.planLanes = 11     -- jumlah posisi lajur yang diperiksa
-Flash.planStep = 0.12    -- detik per langkah
-Flash.planDepth = 25     -- 25 x 0.12 = 3 detik
-Flash.latRate = 45       -- stud/detik geser samping yang realistis (turunkan kalau mobil telat belok)
-Flash.planLast = 0.5
-
-function Flash.planPath(speed: number, egoW: number, egoL: number, margin: number): (number, number)
-	local N, dt, depth = Flash.planLanes, Flash.planStep, Flash.planDepth
-
-	-- 1. Petakan posisi mana yang terisi mobil pada tiap waktu
-	local laneX: { { number } } = {}
-	local blocked: { { boolean } } = {}
-	for k = 0, depth do
-		local travel = speed * dt * k
-		local shift = (Flash.curve(travel))
-		laneX[k], blocked[k] = {}, {}
-		for l = 1, N do
-			laneX[k][l] = sampleLaneX((l - 1) / (N - 1), travel, egoW) - shift
-		end
-	end
-	for _, tr in ipairs(activeTargets) do
-		if tr.model.Parent and not Flash.isTailing(tr, egoW, egoL) then
-			local shift, slope = Flash.curve(tr.dLong)
-			local offset = tr.dLat - shift
-			local slide = math.clamp(tr.vLat - tr.vLong * slope, -30, 30)
-			local rv = tr.vLong - speed
-			-- ditambah setengah jarak per langkah supaya mobil tidak "terlompati"
-			local halfLong = (egoL + tr.length) * 0.5 + 2 + math.abs(rv) * dt * 0.5
-			local halfWide = (egoW + tr.width) * 0.5 + margin
-			for k = 0, depth do
-				local t = dt * k
-				if math.abs(tr.dLong + rv * t) < halfLong then
-					local npcX = offset + slide * math.min(t, 1.2)
-					for l = 1, N do
-						if math.abs(npcX - laneX[k][l]) < halfWide then
-							blocked[k][l] = true
-						end
-					end
-				end
-			end
-		end
-	end
-
-	-- 2. Telusuri semua jalur yang bisa dicapai, simpan yang paling murah
-	local spacing = math.max(1, math.abs(laneX[0][N] - laneX[0][1]) / (N - 1))
-	local maxHop = math.max(1, math.floor(Flash.latRate * dt / spacing))
-	local start = math.clamp(math.floor(getCurrentEgoFrac() * (N - 1) + 0.5) + 1, 1, N)
-	local last = math.floor(Flash.planLast * (N - 1) + 0.5) + 1
-
-	local cost: { { number } } = { [0] = { [start] = 0 } }
-	local parent: { { number } } = {}
-	local deepest = 0
-	for k = 1, depth do
-		cost[k], parent[k] = {}, {}
-		local alive = false
-		for l = 1, N do
-			local c = cost[k - 1][l]
-			if c then
-				for n = math.max(1, l - maxHop), math.min(N, l + maxHop) do
-					local free = not blocked[k][n]
-					for m = math.min(l, n), math.max(l, n) do
-						if m ~= l and blocked[k][m] then
-							free = false
-						end
-					end
-					if free then
-						local total = c + math.abs(n - l) + math.abs(n - last) * 0.03
-						if not cost[k][n] or total < cost[k][n] then
-							cost[k][n], parent[k][n] = total, l
-							alive = true
-						end
-					end
-				end
-			end
-		end
-		if not alive then
-			break
-		end
-		deepest = k
-	end
-
-	if deepest == 0 then
-		return Flash.planLast, 0
-	end
-
-	-- 3. Ambil ujung terbaik lalu mundur ke langkah awal
-	local best, bestCost = start, math.huge
-	for l = 1, N do
-		local c = cost[deepest][l]
-		if c and c < bestCost then
-			best, bestCost = l, c
-		end
-	end
-	local aim = math.min(3, deepest)
-	for k = deepest, aim + 1, -1 do
-		best = parent[k][best]
-	end
-	return (best - 1) / (N - 1), deepest * dt
+Flash.foton = { pick = nil, ring = {}, echo = {} }
+for i = 1, 48 do
+	Flash.foton.ring[i] = makeVisualPart("FSD_FotonRing_" .. i, Color3.fromRGB(190, 120, 255), Enum.Material.Neon)
+end
+for i = 1, 16 do
+	Flash.foton.echo[i] = makeVisualPart("FSD_FotonEcho_" .. i, Color3.fromRGB(255, 80, 100), Enum.Material.Neon)
 end
 
--- ========================================================================
--- APEX 4D RADAR V16 (simulasi dari data posisi Roblox, bukan radar fisik)
--- ========================================================================
-Flash.apex = {
-	enabled = false,  -- false = pantau saja, cara nyetir tidak berubah
-	allowBrake = true, -- rem hanya jika SEMUA lintasan konflik
-	horizon = 2.5, step = 0.1, minStep = 0.005, precision = 0.0001, latRate = 45, margin = 1.5,
-	safeTTC = 1.4, brakeTTC = 0.6, staleTime = 1.5, holdTime = 0.25,
-	tracks = {}, nextId = 0, count = 0,
-	choice = nil, choiceAt = 0, ttc = 99, sep = 99, status = "SIAP",
-	left = true, right = true, hz = 0, last = 0, brakeFrames = 0, frames = 0,
-}
-
-;(function() -- fungsi sendiri supaya tidak menambah jatah variabel lokal skrip utama
-	local A = Flash.apex
-	local SECTORS = { "DEPAN", "DEPAN KANAN", "KANAN", "BLK KANAN", "BELAKANG", "BLK KIRI", "KIRI", "DEPAN KIRI" }
-
-	-- Pelacakan: ID tetap per model, posisi diteruskan (coasting) saat hilang sebentar
-	function A.track(egoPos: Vector3, fwd: Vector3, right: Vector3, now: number)
-		for _, tr in ipairs(activeTargets) do
-			local t = A.tracks[tr.model]
-			if not t then
-				A.nextId += 1
-				t = { id = A.nextId }
-				A.tracks[tr.model] = t
-			end
-			-- Filter alfa-beta (bentuk sederhana Kalman) + nilai keyakinan
-			local dt = math.clamp(now - (t.seen or now), 1 / 240, 0.5)
-			local guess = t.pos and (t.pos + t.vel * dt)
-			local err = guess and (tr.pos - guess)
-			if not err or err.Magnitude > 40 then -- baru muncul / respawn
-				t.pos, t.vel, t.conf = tr.pos, tr.vel, 0.2
-			else
-				t.pos = guess + err * 0.6
-				t.vel = (t.vel + err * (0.15 / dt)):Lerp(tr.vel, 0.5)
-				t.conf += (math.clamp(1 - err.Magnitude / 8, 0, 1) - t.conf) * 0.1
-			end
-			t.acc, t.seen = tr.acc, now
-			t.width, t.length, t.isPlayer = tr.width, tr.length, tr.isPlayer
+function Flash.hideFoton()
+	for _, list in ipairs({ Flash.foton.ring, Flash.foton.echo }) do
+		for _, part in ipairs(list) do
+			part.Transparency = 1
 		end
-		local list = {}
-		for model, t in pairs(A.tracks) do
-			local age = now - t.seen
-			if not model.Parent or age > A.staleTime then
-				A.tracks[model] = nil
-			else
-				local pos = t.pos + t.vel * age
-				local rel = pos - egoPos
-				local shift, slope = Flash.curve(rel:Dot(roadFwd))
-				t.now = pos
-				t.s = rel:Dot(roadFwd)
-				t.d = rel:Dot(roadRight) - shift
-				t.vs = t.vel:Dot(roadFwd)
-				t.vd = math.clamp(t.vel:Dot(roadRight) - t.vs * slope, -30, 30)
-				t.as = math.clamp(t.acc:Dot(roadFwd), -40, 40)
-				t.dist = Vector3.new(rel.X, 0, rel.Z).Magnitude
-				t.angle = math.deg(math.atan2(rel:Dot(right), rel:Dot(fwd)))
-				t.sector = SECTORS[math.floor((t.angle + 382.5) / 45) % 8 + 1]
-				t.nextPos = pos + t.vel * 0.5 + t.acc * 0.125 -- P0 + V*t + 0.5*A*t^2, t = 0.5
-				t.changing = math.abs(t.vd) > 5
-				t.coast = age > 0.2
-				table.insert(list, t)
-			end
-		end
-		A.count = #list
-		return list
 	end
+end
 
-	-- Uji satu lintasan (geser ke offset x): hasil TTC, jarak sisa terkecil (CPA), NPC penyebab
-	function A.test(list, x: number, speed: number, egoW: number, egoL: number): (number, number, any)
-		local ttc, sep, cause = 99, 99, nil
-		for _, t in ipairs(list) do
-			local halfS = (egoL + t.length) * 0.5 + 3
-			local halfD = (egoW + t.width) * 0.5 + A.margin
-			local side = math.sign(x)
-			local behind = t.s < -halfS * 0.5 and math.abs(t.d) < halfD -- menempel di belakang, diabaikan
-			local function gaps(tm: number): (number, number)
-				local s = t.s + (t.vs - speed) * tm + 0.5 * t.as * math.min(tm, 1) ^ 2
-				local d = t.d + t.vd * math.min(tm, 1.2)
-				local ego = side * math.min(math.abs(x), A.latRate * tm)
-				-- dua kemungkinan: NPC lanjut memotong, atau tetap di lajurnya
-				return math.abs(s) - halfS, math.min(math.abs(d - ego), math.abs(t.d - ego)) - halfD
-			end
-			-- batas kecepatan saling mendekat, untuk menentukan lompatan waktu yang aman
-			local closeS = math.abs(t.vs - speed) + math.abs(t.as) + 1
-			local closeD = A.latRate + math.abs(t.vd)
-			local tm, free = 0, 0
-			while tm <= A.horizon do
-				local gapS, gapD = gaps(tm)
-				sep = math.min(sep, math.max(gapS, gapD))
-				if gapS < 0 and gapD < 0 and not behind then
-					-- persempit waktu tabrakan sampai teliti 0,1 milidetik
-					local lo, hi = free, tm
-					while hi - lo > A.precision do
-						local mid = (lo + hi) * 0.5
-						local mS, mD = gaps(mid)
-						if mS < 0 and mD < 0 then
-							hi = mid
-						else
-							lo = mid
-						end
-					end
-					if hi < ttc then
-						ttc, cause = hi, t
-					end
-					break
+-- Detik sampai tabrakan kalau mobil pindah ke lajur "frac" (6 = aman)
+function Flash.fotonTime(frac: number, speed: number, egoW: number, egoL: number): number
+	local best = 6
+	for _, tr in ipairs(activeTargets) do
+		local s = math.max(0, tr.dLong)
+		local x = sampleLaneX(frac, s, egoW)
+		local half = (tr.width + egoW) * 0.5 + 1.2
+		local gap = tr.bumperGap
+		if gap > -(egoL + tr.length) * 0.5 then
+			if gap < 14 then
+				-- Di samping mobil: jangan memotong ke arahnya
+				if tr.dLat > math.min(0, x) - half and tr.dLat < math.max(0, x) + half and math.abs(x) > 1 then
+					best = 0
 				end
-				free = tm
-				tm += math.clamp(math.max(gapS / closeS, gapD / closeD), A.minStep, A.step)
-			end
-		end
-		return ttc, sep, cause
-	end
-
-	function A.plan(egoPos: Vector3, fwd: Vector3, right: Vector3, speed: number, egoW: number, egoL: number, targetFrac: number, throttle: number): (number, number, string?)
-		local now = os.clock()
-		if A.last > 0 then
-			A.hz += (1 / math.max(1e-3, now - A.last) - A.hz) * 0.1
-		end
-		A.last = now
-		local list = A.track(egoPos, fwd, right, now)
-		A.list = list
-		local base = (Flash.curve(0))
-		local function offset(frac: number): number
-			return (sampleLaneX(frac, 0, egoW)) - base
-		end
-		local current = getCurrentEgoFrac()
-		A.left = A.test(list, -10, speed, egoW, egoL) > A.safeTTC
-		A.right = A.test(list, 10, speed, egoW, egoL) > A.safeTTC
-
-		local onRoute = Flash.routeAhead(egoPos, fwd, 1) ~= nil
-		local wanted = onRoute and 0 or offset(targetFrac)
-		local ttc, sep, cause = A.test(list, wanted, speed, egoW, egoL)
-		A.ttc, A.sep, A.status = ttc, sep, "AMAN"
-		A.frames += 1
-		if not A.enabled or ttc > A.safeTTC then
-			A.choice = nil
-			return targetFrac, throttle, nil
-		end
-
-		local frac = targetFrac
-		if not onRoute then
-			local bestScore, bestFrac, bestTtc, bestCause = -math.huge, targetFrac, ttc, cause
-			for i = 0, 8 do
-				local f = i / 8
-				local t2, s2, c2 = A.test(list, offset(f), speed, egoW, egoL)
-				local score = math.min(t2, A.horizon) * 100 + math.min(s2, 10) * 2
-					- math.abs(f - current) * 30 - math.abs(f - (A.choice or current)) * 20
-				if score > bestScore then
-					bestScore, bestFrac, bestTtc, bestCause = score, f, t2, c2
+			else
+				local closing = speed - tr.vLong
+				if closing > 1 then
+					local t = gap / closing
+					local lat = tr.dLat + tr.vLat * math.min(t, 1)
+					if math.abs(lat - x) < half then
+						best = math.min(best, t)
+					end
 				end
 			end
-			-- Histeresis: tahan pilihan lama selama masih aman
-			if A.choice and now - A.choiceAt < A.holdTime and A.test(list, offset(A.choice), speed, egoW, egoL) > A.safeTTC then
-				bestFrac, bestTtc = A.choice, A.safeTTC + 0.1
-			elseif bestFrac ~= A.choice then
-				A.choice, A.choiceAt = bestFrac, now
-			end
-			frac, ttc, cause = bestFrac, bestTtc, bestCause
-			A.ttc, A.status = ttc, "MENGHINDAR"
 		end
+	end
+	return best
+end
 
-		if A.allowBrake and ttc < A.brakeTTC and cause and cause.s > 0 then
-			Flash.brakeFloor = math.max(40, cause.vs - 3)
-			A.status = "REM DARURAT"
-			A.brakeFrames += 1
-			return frac, -1, "APEX: REM (semua jalur tertutup)"
-		end
-		return frac, throttle, (not onRoute) and "APEX: MENGHINDAR" or nil
+-- Pengaman di atas planner lama: hanya ganti lajur kalau pilihannya jelas lebih aman
+function Flash.fotonPlan(frac: number, egoFrac: number, speed: number, egoW: number, egoL: number): (number, string)
+	local planned = Flash.fotonTime(frac, speed, egoW, egoL)
+	if planned >= 2.5 then
+		Flash.foton.pick = nil
+		return frac, string.format("FOTON: JALUR AMAN %.1f dtk", planned)
 	end
+	local bestFrac, bestTime, bestScore = frac, planned, planned - 0.8 * math.abs(frac - egoFrac)
+	for i = 0, 10 do
+		local c = i / 10
+		local t = Flash.fotonTime(c, speed, egoW, egoL)
+		local score = t - 0.8 * math.abs(c - egoFrac)
+		if Flash.foton.pick and math.abs(c - Flash.foton.pick) < 0.05 then
+			score += 0.5 -- tidak ragu-ragu antar lajur
+		end
+		if score > bestScore then
+			bestFrac, bestTime, bestScore = c, t, score
+		end
+	end
+	if bestTime < planned + 0.6 then
+		Flash.foton.pick = nil
+		return frac, string.format("FOTON: WASPADA %.1f dtk", planned)
+	end
+	Flash.foton.pick = bestFrac
+	return bestFrac, string.format("FOTON: LAJUR %d%% (%.1f dtk)", math.floor(bestFrac * 100), bestTime)
+end
 
-	-- Panel terpisah, menu lama tidak diubah
-	local function new(class: string, parent: Instance, props): any
-		local o = Instance.new(class)
-		for k, v in pairs(props) do
-			(o :: any)[k] = v
-		end
-		o.Parent = parent
-		return o
+-- Cincin pulsa yang melebar + tiang gema di tiap kendaraan (merah = mendekat, biru = menjauh)
+function Flash.drawFoton(egoPos: Vector3, speed: number)
+	if Config.Mode ~= "FOTON" or not Config.Visual3D then
+		Flash.hideFoton()
+		return
 	end
-	local panel = new("Frame", screenGui, { Name = "ApexPanel", Size = UDim2.fromOffset(190, 300), Position = UDim2.new(1, -200, 0, 60), BackgroundColor3 = Color3.fromRGB(10, 14, 22), BackgroundTransparency = 0.15, Active = true, Draggable = true })
-	addCorner(panel, 8)
-	local button = new("TextButton", panel, { Size = UDim2.new(1, -12, 0, 22), Position = UDim2.fromOffset(6, 6), Text = "APEX V16: PANTAU SAJA", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = Color3.fromRGB(24, 70, 90) })
-	addCorner(button, 5)
-	button.Activated:Connect(function()
-		A.enabled = not A.enabled
-		button.Text = "APEX V16: " .. (A.enabled and "IKUT KONTROL" or "PANTAU SAJA")
-	end)
-	local scope = new("Frame", panel, { Size = UDim2.fromOffset(130, 130), Position = UDim2.fromOffset(30, 34), BackgroundColor3 = Color3.fromRGB(16, 30, 42) })
-	addCorner(scope, 65)
-	new("Frame", scope, { Size = UDim2.fromOffset(7, 11), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BackgroundColor3 = Color3.fromRGB(60, 190, 255), BorderSizePixel = 0 })
-	local blips = {}
-	for i = 1, 30 do
-		blips[i] = new("Frame", scope, { Size = UDim2.fromOffset(6, 6), AnchorPoint = Vector2.new(0.5, 0.5), Visible = false, BorderSizePixel = 0 })
-		addCorner(blips[i], 3)
+	local phase = (os.clock() * 1.4) % 1
+	local radius = 8 + phase * 150
+	local y = nearGroundY + 0.5
+	for i, part in ipairs(Flash.foton.ring) do
+		local a = (i - 1) / 48 * math.pi * 2
+		local b = i / 48 * math.pi * 2
+		local p = Vector3.new(egoPos.X + math.cos(a) * radius, y, egoPos.Z + math.sin(a) * radius)
+		local q = Vector3.new(egoPos.X + math.cos(b) * radius, y, egoPos.Z + math.sin(b) * radius)
+		part.Size = Vector3.new(0.35, 0.12, (q - p).Magnitude)
+		part.CFrame = CFrame.lookAt((p + q) * 0.5, q)
+		part.Transparency = 0.25 + phase * 0.7
 	end
-	local info = new("TextLabel", panel, { Size = UDim2.new(1, -12, 1, -172), Position = UDim2.fromOffset(6, 168), BackgroundTransparency = 1, Font = Enum.Font.Code, TextSize = 10, TextColor3 = Color3.fromRGB(210, 230, 245), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "Menunggu mobil..." })
-	local acc = 0
-
-	function A.ui(dt: number, speed: number)
-		acc += dt
-		if acc < 0.1 then
-			return
+	local n = 0
+	for _, tr in ipairs(activeTargets) do
+		local dist = (tr.pos - egoPos).Magnitude
+		if dist < 170 and n < #Flash.foton.echo then
+			n += 1
+			local part = Flash.foton.echo[n]
+			local hit = math.clamp(1 - math.abs(dist - radius) / 30, 0, 1)
+			local height = 4 + hit * 5
+			part.Size = Vector3.new(0.5, height, 0.5)
+			part.CFrame = CFrame.new(tr.pos + Vector3.new(0, 4 + height * 0.5, 0))
+			part.Color = (speed - tr.vLong > 0) and Color3.fromRGB(255, 75, 95) or Color3.fromRGB(80, 160, 255)
+			part.Transparency = 0.55 - hit * 0.45
 		end
-		acc = 0
-		local list = A.list or {}
-		table.sort(list, function(a, b) return a.dist < b.dist end)
-		for i, blip in ipairs(blips) do
-			local t = list[i]
-			blip.Visible = t ~= nil and t.dist < 180
-			if t then
-				local r = math.rad(t.angle)
-				blip.Position = UDim2.fromScale(0.5 + math.sin(r) * t.dist / 380, 0.5 - math.cos(r) * t.dist / 380)
-				blip.BackgroundColor3 = t.coast and Color3.fromRGB(140, 140, 150) or (t.dist < 35 and Color3.fromRGB(255, 70, 80) or (t.dist < 80 and Color3.fromRGB(255, 200, 60) or Color3.fromRGB(80, 240, 160)))
-			end
-		end
-		local rows = {
-			string.format("NPC %d | %.0f Hz | rem %.0f%%", A.count, A.hz, 100 * A.brakeFrames / math.max(1, A.frames)),
-			string.format("%s | TTC %s", A.status, A.ttc < 99 and string.format("%.4fs", A.ttc) or "-"),
-			string.format("CPA %.1f | KIRI %s KANAN %s", A.sep, A.left and "OK" or "X", A.right and "OK" or "X"),
-		}
-		for i = 1, math.min(4, #list) do
-			local t = list[i]
-			table.insert(rows, string.format("#%d %s %s %.0fst\n   rel %+.0f yakin %.0f%%%s%s", t.id, t.isPlayer and "PEMAIN" or "NPC", t.sector, t.dist, t.vs - speed, t.conf * 100, t.changing and " PINDAH" or "", t.coast and " (prediksi)" or ""))
-		end
-		info.Text = table.concat(rows, "\n")
 	end
-end)()
+	for i = n + 1, #Flash.foton.echo do
+		Flash.foton.echo[i].Transparency = 1
+	end
+end
 
 local registryAccum = 1.0
 local markaScanAccum = 1.0
 local roadScanAccum = 1.0
 local uiAccum = 0.0
 
-if shared.TeslaConn then shared.TeslaConn:Disconnect() end -- cegah loop ganda saat dijalankan ulang
-shared.TeslaConn = RunService.Heartbeat:Connect(function(dt: number)
+RunService.Heartbeat:Connect(function(dt: number)
 	local seat, carModel, root = getEgoVehicle()
 	if not seat or not root then
 		cleanupActuator()
 		hideAll3DVisuals()
 		Flash.hideRoadRadar()
+		Flash.hideFoton()
 		cachedEgoModel = nil
 		roadFrameReady = false
 		hasLockedMainRoad = false
@@ -5171,33 +4956,15 @@ shared.TeslaConn = RunService.Heartbeat:Connect(function(dt: number)
         end
     end
 
-	-- Perencana berlapis punya keputusan akhir soal lajur (kecepatan tidak diubah)
-	if Config.Enabled and manualSteer == 0 and egoForwardSpeed > 24 then
-		local frac, survive = Flash.planPath(egoForwardSpeed, cachedEgoW, cachedEgoL, 1.2)
-		if survive < 2.4 then
-			-- Padat: coba lagi dengan jarak samping lebih tipis
-			local tightFrac, tightSurvive = Flash.planPath(egoForwardSpeed, cachedEgoW, cachedEgoL, 0.3)
-			if tightSurvive > survive then
-				frac, survive = tightFrac, tightSurvive
-			end
-		end
-		if survive > 0 then
-			Flash.planLast = frac
-			targetFrac = frac
-			primaryTargetFrac = frac
-			committedTargetFrac = frac
-			primaryIsCutting = math.abs(frac - getCurrentEgoFrac()) > 0.04
-			primaryIsBlocked = false
-			primaryBlockerDist = 1000
-			decision = string.format("RENCANA AMAN %.1f dtk", survive)
-		end
-	end
-
 	-- Tanpa rem: semua perintah rem otomatis diganti gas penuh
 	if Flash.noBrake and Config.DrivingStyle == "NO_HESI" and manualSteer == 0 and throttleCmd < 1
 		and egoForwardSpeed < getConfiguredTargetSpeed() then
 		throttleCmd = 1.0
 		decision = "SATSET: FULL GAS"
+	end
+
+	if Config.Mode == "FOTON" and manualSteer == 0 then
+		targetFrac, decision = Flash.fotonPlan(targetFrac, getCurrentEgoFrac(), egoForwardSpeed, cachedEgoW, cachedEgoL)
 	end
 
 	if Config.DrivingStyle == "FSD" and manualSteer == 0 and math.abs(roadCurvature) > 0.0008 then
@@ -5209,16 +4976,6 @@ shared.TeslaConn = RunService.Heartbeat:Connect(function(dt: number)
 			decision = string.format("FSD: TIKUNGAN %d st/s", math.floor(limit))
 		end
 	end
-
-	-- APEX V16: memantau; ikut mengontrol hanya jika tombolnya diaktifkan
-	if manualSteer == 0 then
-		local apexNote: string?
-		targetFrac, throttleCmd, apexNote = Flash.apex.plan(egoPos, seatFwd, seatRight, egoForwardSpeed, cachedEgoW, cachedEgoL, targetFrac, throttleCmd)
-		if apexNote then
-			decision = apexNote
-		end
-	end
-	Flash.apex.ui(dt, egoForwardSpeed)
 
 	-- 3. Render 360° Surround Radar (Halo Ring + 20 Sinar) + Tembok Virtual (60 Hz Instan!)
 	renderSurroundRadarAndWallInstant(egoPos, seatFwd, cachedEgoW, cachedEgoL)
@@ -5239,6 +4996,7 @@ shared.TeslaConn = RunService.Heartbeat:Connect(function(dt: number)
 		updateVisuals(egoPos, egoForwardSpeed, cachedEgoW)
 	end
 	Flash.drawRoadRadar(egoPos, seatFwd, cachedEgoW, egoForwardSpeed, targetFrac)
+	Flash.drawFoton(egoPos, egoForwardSpeed)
 end)
 
 refreshButtons()
