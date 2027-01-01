@@ -3864,9 +3864,9 @@ local function P(x: number, z: number): Vector3
 end
 Flash.zones = {
 	-- FINISH -> titik awal -> jalan utama (dari rekaman). AI penyalip ambil alih lagi setelah Z -1995.
-	{ name = "FINISH", speed = 110, pts = { P(-3511, 1605), P(-3517, 1556), P(-3524, 1508), P(-3527, 1457), P(-3527, 1411), P(-3530, 1382), P(-3532, 1357), P(-3535, 1331), P(-3536, 1298), P(-3536, 1262), P(-3536, 1223), P(-3536, 1179), P(-3536, 1127), P(-3536, 1077), P(-3536, 1025), P(-3536, 965), P(-3536.5, 903), P(-3537, 821), P(-3537, 721), P(-3538.4, 664), P(-3540.5, 599), P(-3541.6, 531), P(-3541, 463), P(-3540, 322), P(-3537.5, 178), P(-3538, -53), P(-3538, -216), P(-3539, -301), P(-3552, -390), P(-3549, -477), P(-3531, -559), P(-3532, -636), P(-3532, -715), P(-3534, -800), P(-3537, -876), P(-3539.5, -960), P(-3542, -1051), P(-3546.7, -1223), P(-3550, -1399), P(-3550, -1563), P(-3542, -1648), P(-3534, -1710), P(-3526, -1774), P(-3519, -1831), P(-3512.6, -1882), P(-3507, -1926), P(-3502, -1964), P(-3498, -1995) } },
-	{ name = "BETON 2", speed = 110, pts = { P(-20397, -6250), P(-20405, -6100), P(-20420, -6010), P(-20422, -5980), P(-20416, -5945), P(-20408, -5880), P(-20406, -5750) } },
-	{ name = "BETON 1", speed = 90, pts = { P(-20960, -7409), P(-20860, -7330), P(-20775, -7225), P(-20757, -7182), P(-20740, -7163), P(-20712, -7112), P(-20660, -7030) } },
+	{ name = "FINISH", speed = math.huge, pts = { P(-3511, 1605), P(-3517, 1556), P(-3524, 1508), P(-3527, 1457), P(-3527, 1411), P(-3530, 1382), P(-3532, 1357), P(-3535, 1331), P(-3536, 1298), P(-3536, 1262), P(-3536, 1223), P(-3536, 1179), P(-3536, 1127), P(-3536, 1077), P(-3536, 1025), P(-3536, 965), P(-3536.5, 903), P(-3537, 821), P(-3537, 721), P(-3538.4, 664), P(-3540.5, 599), P(-3541.6, 531), P(-3541, 463), P(-3540, 322), P(-3537.5, 178), P(-3538, -53), P(-3538, -216), P(-3539, -301), P(-3552, -390), P(-3549, -477), P(-3531, -559), P(-3532, -636), P(-3532, -715), P(-3534, -800), P(-3537, -876), P(-3539.5, -960), P(-3542, -1051), P(-3546.7, -1223), P(-3550, -1399), P(-3550, -1563), P(-3542, -1648), P(-3534, -1710), P(-3526, -1774), P(-3519, -1831), P(-3512.6, -1882), P(-3507, -1926), P(-3502, -1964), P(-3498, -1995) } },
+	{ name = "BETON 2", speed = math.huge, pts = { P(-20397, -6250), P(-20405, -6100), P(-20420, -6010), P(-20422, -5980), P(-20416, -5945), P(-20408, -5880), P(-20406, -5750) } },
+	{ name = "BETON 1", speed = math.huge, pts = { P(-20960, -7409), P(-20860, -7330), P(-20775, -7225), P(-20757, -7182), P(-20740, -7163), P(-20712, -7112), P(-20660, -7030) } },
 }
 
 -- Mengembalikan arah setir, batas kecepatan, dan nama zona kalau mobil ada di zona beton
@@ -3978,7 +3978,7 @@ local function executeNoHesiActuation(
 			and math.clamp(math.min(math.max(28, primaryBlockerDist * 0.66), egoForwardSpeed * preset.CutLookaheadScale + 16), 24, 104)
 		or baseLook
 
-	lookDist = math.max(20, lookDist / (1 + math.abs(roadCurvature) * 180))
+	lookDist = math.max(20, lookDist / (1 + math.abs(roadCurvature) * 320))
 	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
 	local targetDirFlat = (roadFwd * lookDist + roadRight * targetLatOnRoad)
 	if targetDirFlat.Magnitude < 0.01 then
@@ -3995,7 +3995,8 @@ local function executeNoHesiActuation(
 	local speedSteerScale = math.clamp(560 / math.max(560, egoForwardSpeed), 0.82, 1)
 	local curveSteerBoost = 1 + math.clamp(curveStrength * 2.35, 0, 0.88)
 	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * speedSteerScale * curveSteerBoost
-	local clampedAngle = math.clamp(rawAngle, -maxAngle, maxAngle)
+	local cornerBoost = 1 + math.clamp(curveStrength * 2.0, 0, 0.6) -- makin tajam jalan, makin tegas setir
+	local clampedAngle = math.clamp(rawAngle * cornerBoost, -maxAngle, maxAngle)
 
 	-- Prediksi yaw: redam sedikit sesuai putaran aktual supaya respons tajam tidak memantul.
 	local yawRateNow = root.AssemblyAngularVelocity:Dot(smoothedRoadNormal)
