@@ -2806,9 +2806,11 @@ local function updateWorldRoadFrame(
 	local wTotal = 0
 	local deltaPsiWeighted = 0
 
-	if npcCorridor.flowValid then
+	-- NPC pindah lajur tidak boleh membelokkan mobil: minimal 2 NPC dan selisih kecil
+	if npcCorridor.flowValid and trafficFlowCount >= 2
+		and math.abs(angleBetweenXZ(roadFwd, npcCorridor.flowDir)) < math.rad(12) then
 		local deltaFromNpc = angleBetweenXZ(roadFwd, npcCorridor.flowDir)
-		local wNpcFlow = math.min(0.95 * math.max(1, trafficFlowCount), 3.4)
+		local wNpcFlow = 0.8
 		deltaPsiWeighted += wNpcFlow * deltaFromNpc
 		wTotal += wNpcFlow
 	end
@@ -2841,7 +2843,7 @@ local function updateWorldRoadFrame(
 		local measVar = 1 / wTotal
 		local K = kalmanP / (kalmanP + measVar)
 		local innovation = deltaPsiWeighted / wTotal
-		local deltaApply = math.clamp(K * innovation, -0.075, 0.075)
+		local deltaApply = math.clamp(K * innovation, -Flash.maxRoadTurn, Flash.maxRoadTurn)
 
 		if math.abs(deltaApply) > 1e-4 then
 			setRoadHeadingUnit(rotateVecY(roadFwd, deltaApply))
@@ -3874,6 +3876,41 @@ Flash.dodgeOffset = 0
 Flash.cutState = nil
 Flash.cutRange = 170 -- jarak mulai mengincar mobil depan (stud)
 Flash.maxBlink = 14 -- lompatan samping terjauh (stud)
+Flash.maxRoadTurn = 0.045 -- batas belok arah jalan per scan (radian); kecil = lebih lurus
+
+Flash.routeGrip = 250 -- besar = tikungan diambil lebih kencang
+
+-- PENJAGA TEMBOK: kalau arah laju akan kena tembok, pilih arah terdekat yang kosong
+function Flash.wallGuard(root: BasePart, dir: Vector3, speed: number, egoW: number): Vector3
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	local skip: { Instance } = { visualsFolder }
+	if cachedEgoModel then table.insert(skip, cachedEgoModel) end
+	for _, tr in ipairs(activeTargets) do table.insert(skip, tr.model) end
+	params.FilterDescendantsInstances = skip
+
+	local reach = math.clamp(speed * 0.6, 35, 180)
+	local function clearance(d: Vector3): number
+		local side = d:Cross(Vector3.yAxis).Unit * (egoW * 0.5 + 1)
+		return math.min(
+			Flash.wallDist(root.Position + side, d, reach, params),
+			Flash.wallDist(root.Position - side, d, reach, params)
+		)
+	end
+
+	local bestDir, best = dir, clearance(dir)
+	if best >= reach then return dir end
+	for _, deg in ipairs({ 3, -3, 6, -6, 10, -10, 16, -16, 24, -24, 34, -34, 45, -45 }) do
+		local d = rotateVecY(dir, math.rad(deg)).Unit
+		local c = clearance(d)
+		if c > best + 2 then
+			bestDir, best = d, c
+			if c >= reach then break end
+		end
+	end
+	return bestDir
+end
 
 -- jarak ke tembok di satu sisi (maks kalau kosong)
 function Flash.wallDist(p: Vector3, dir: Vector3, maxDist: number, params: RaycastParams): number
@@ -4289,6 +4326,22 @@ local function executeNoHesiActuation(
 		moveDir = cutDir
 	elseif routeDir then
 		moveDir = Flash.dodge(root, routeDir, seatFwd, egoW, egoForwardSpeed)
+	end
+	moveDir = Flash.wallGuard(root, moveDir, egoForwardSpeed, egoW)
+	-- REM TIKUNGAN: lihat rute 60 dan 160 stud di depan, pelankan kalau menikung tajam
+	if routeDir then
+		local near = Flash.routeAhead(root.Position, seatFwd, 60)
+		local far = Flash.routeAhead(root.Position, seatFwd, 160)
+		if near and far then
+			local here = Vector3.new(root.Position.X, 0, root.Position.Z)
+			local bend = math.abs(angleBetweenXZ((near - here).Unit, (far - near).Unit))
+			if bend > math.rad(12) then
+				local limit = math.max(110, math.sqrt(Flash.routeGrip * 80 / bend))
+				if nextSpeed > limit then
+					nextSpeed = math.max(limit, egoForwardSpeed - 600 * dt)
+				end
+			end
+		end
 	end
 	Flash.lastSpeed = nextSpeed
 	local finalHoriz = moveDir * nextSpeed
@@ -5138,6 +5191,88 @@ RunService.Heartbeat:Connect(function(dt: number)
 	end
 	Flash.drawRoadRadar(egoPos, seatFwd, cachedEgoW, egoForwardSpeed, targetFrac)
 end)
+
+-- REKAM RUTE (ANDROID): ketuk tombol, setir manual, ketuk lagi. Rute langsung dipakai.
+function Flash.startRecorder()
+	local points: { Vector3 } = {}
+	local recording = false
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "FSD_RouteRecorder"
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 50
+	gui.Parent = localPlayer:WaitForChild("PlayerGui")
+
+	local button = Instance.new("TextButton")
+	button.Size = UDim2.fromOffset(130, 40)
+	button.Position = UDim2.new(0.5, -65, 0, 8)
+	button.BackgroundColor3 = Color3.fromRGB(40, 45, 60)
+	button.TextColor3 = Color3.new(1, 1, 1)
+	button.TextSize = 15
+	button.Text = "REKAM RUTE"
+	button.Parent = gui
+
+	-- kotak hasil untuk disalin (supaya rute tidak hilang saat keluar game)
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0.6, 0, 0.35, 0)
+	box.Position = UDim2.new(0.2, 0, 0, 56)
+	box.MultiLine = true
+	box.TextWrapped = true
+	box.ClearTextOnFocus = false
+	box.TextSize = 12
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.TextYAlignment = Enum.TextYAlignment.Top
+	box.Visible = false
+	box.Parent = gui
+
+	local close = Instance.new("TextButton")
+	close.Size = UDim2.fromOffset(70, 32)
+	close.Position = UDim2.new(1, -70, 1, 4)
+	close.Text = "TUTUP"
+	close.Parent = box
+	close.Activated:Connect(function() box.Visible = false end)
+
+	button.Activated:Connect(function()
+		recording = not recording
+		if recording then
+			table.clear(points)
+			box.Visible = false
+			Config.Enabled = false
+			refreshButtons()
+			button.Text = "SELESAI REKAM"
+			return
+		end
+		button.Text = "REKAM RUTE"
+		if #points < 3 then return end
+
+		local text = { '{ name = "UTAMA", pts = {' }
+		for _, v in ipairs(points) do
+			table.insert(text, string.format("P(%.0f, %.0f),", v.X, v.Z))
+		end
+		table.insert(text, "} },")
+		box.Text = table.concat(text, " ")
+		box.Visible = true
+
+		local pts = table.clone(points)
+		-- kalau rute membentuk putaran penuh, sambungkan ujung ke awal
+		if (pts[#pts] - pts[1]).Magnitude < 150 then
+			for i = 1, math.min(5, #points) do table.insert(pts, points[i]) end
+		end
+		if Flash.zones[1].name == "UTAMA" then table.remove(Flash.zones, 1) end
+		table.insert(Flash.zones, 1, { name = "UTAMA", pts = pts })
+	end)
+
+	RunService.Heartbeat:Connect(function()
+		if not recording then return end
+		local _, _, root = getEgoVehicle()
+		if not root then return end
+		local at = Vector3.new(root.Position.X, 0, root.Position.Z)
+		if #points == 0 or (at - points[#points]).Magnitude >= 25 then
+			table.insert(points, at)
+		end
+	end)
+end
+Flash.startRecorder()
 
 refreshButtons()
 
