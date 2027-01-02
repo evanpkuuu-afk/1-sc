@@ -1350,11 +1350,6 @@ local function refreshButtons()
 	modeBtn.Text = (Config.Mode == "SIDE_FARM") and "MODE 2: SIDE-BY-SIDE FARM [ON]" or "MODE 1: DRIVE / OVERTAKE"
 	modeBtn.BackgroundColor3 = (Config.Mode == "SIDE_FARM") and Color3.fromRGB(32, 105, 72) or Color3.fromRGB(28, 68, 88)
 	modeBtn.TextColor3 = (Config.Mode == "SIDE_FARM") and Color3.fromRGB(155, 255, 190) or Color3.fromRGB(145, 230, 255)
-	if Config.Mode == "FOTON" then
-		modeBtn.Text = "MODE 3: FOTON 4D [ON]"
-		modeBtn.BackgroundColor3 = Color3.fromRGB(78, 40, 120)
-		modeBtn.TextColor3 = Color3.fromRGB(225, 195, 255)
-	end
 	if Config.DrivingStyle == "NO_HESI" then
 		styleBtn.BackgroundColor3 = Color3.fromRGB(88, 32, 24)
 		styleBtn.TextColor3 = Color3.fromRGB(255, 175, 95)
@@ -1393,7 +1388,7 @@ toggleBtn.MouseButton1Click:Connect(function()
 end)
 
 modeBtn.MouseButton1Click:Connect(function()
-	Config.Mode = (Config.Mode == "DRIVE") and "SIDE_FARM" or ((Config.Mode == "SIDE_FARM") and "FOTON" or "DRIVE")
+	Config.Mode = (Config.Mode == "DRIVE") and "SIDE_FARM" or "DRIVE"
 	sideFarmTargetModel = nil
 	sideFarmSide = 0
 	speedTargetOverride = nil
@@ -4724,188 +4719,6 @@ function Flash.drawRoadRadar(egoPos: Vector3, fwd: Vector3, egoW: number, speed:
 	end
 end
 
--- ========================================================================
--- MODE 3: FOTON 4D (jarak + arah + tinggi + kecepatan mendekat)
--- ========================================================================
-Flash.farRadar = true -- false = Mode 1 dan 2 kembali seperti semula
-Flash.foton = { pick = nil, ring = {}, echo = {}, far = {}, mem = {}, nextScan = 0, range = 5000 }
-for i = 1, 48 do
-	Flash.foton.ring[i] = makeVisualPart("FSD_FotonRing_" .. i, Color3.fromRGB(190, 120, 255), Enum.Material.Neon)
-end
-for i = 1, 16 do
-	Flash.foton.echo[i] = makeVisualPart("FSD_FotonEcho_" .. i, Color3.fromRGB(255, 80, 100), Enum.Material.Neon)
-end
-
-function Flash.hideFoton()
-	for _, list in ipairs({ Flash.foton.ring, Flash.foton.echo }) do
-		for _, part in ipairs(list) do
-			part.Transparency = 1
-		end
-	end
-end
-
--- Detik sampai tabrakan kalau mobil pindah ke lajur "frac" (6 = aman)
-function Flash.fotonTime(frac: number, speed: number, egoW: number, egoL: number): number
-	local best = 6
-	for _, tr in ipairs(activeTargets) do
-		local s = math.max(0, tr.dLong)
-		local x = sampleLaneX(frac, s, egoW)
-		local half = (tr.width + egoW) * 0.5 + 1.2
-		local gap = tr.bumperGap
-		if gap > -(egoL + tr.length) * 0.5 then
-			if gap < 14 then
-				-- Di samping mobil: jangan memotong ke arahnya
-				if tr.dLat > math.min(0, x) - half and tr.dLat < math.max(0, x) + half and math.abs(x) > 1 then
-					best = 0
-				end
-			else
-				local closing = speed - tr.vLong
-				if closing > 1 then
-					local t = gap / closing
-					local lat = tr.dLat + tr.vLat * math.min(t, 1)
-					if math.abs(lat - x) < half then
-						best = math.min(best, t)
-					end
-				end
-			end
-		end
-	end
-	return best
-end
-
--- Pindai jauh (10x per detik): semua NPC yang sudah dimuat game, sampai "range" stud
-function Flash.fotonScan(egoPos: Vector3)
-	local now = os.clock()
-	if now < Flash.foton.nextScan then
-		return
-	end
-	Flash.foton.nextScan = now + 0.1
-	local far, mem = {}, {}
-	local folder = Workspace:FindFirstChild("TrafficFolder")
-	for _, mdl in ipairs(folder and folder:GetChildren() or {}) do
-		if mdl:IsA("Model") then
-			local pos = mdl:GetPivot().Position
-			local rel = pos - egoPos
-			local d = rel:Dot(roadFwd)
-			if d > 40 and d < Flash.foton.range then
-				local old = Flash.foton.mem[mdl]
-				local v = old and old.v or 0
-				if old and now > old.t then
-					local step = pos - old.pos
-					if step.Magnitude < 60 then
-						v += (step:Dot(roadFwd) / (now - old.t) - v) * 0.5
-					end
-				end
-				mem[mdl] = { pos = pos, t = now, v = v }
-				-- baru dipakai setelah kecepatannya terbaca
-				local lat = rel:Dot(roadRight) - Flash.curve(d)
-				if old and math.abs(lat) < 80 then
-					table.insert(far, { d = d, lat = lat, v = v })
-				end
-			end
-		end
-	end
-	Flash.foton.far, Flash.foton.mem = far, mem
-end
-
--- Nilai kepadatan lajur untuk 2-10 detik ke depan (makin besar makin ramai)
-function Flash.fotonCrowd(frac: number, speed: number, egoW: number): number
-	local x = sampleLaneX(frac, 0, egoW)
-	local crowd = 0
-	for _, car in ipairs(Flash.foton.far) do
-		local closing = speed - car.v
-		if closing > 1 and math.abs(car.lat - x) < egoW + 3 then
-			local t = car.d / closing
-			if t > 2 and t < 10 then
-				crowd += (10 - t) / 8
-			end
-		end
-	end
-	return crowd
-end
-
--- Pengaman di atas planner lama: hanya ganti lajur kalau pilihannya jelas lebih aman
-function Flash.fotonPlan(frac: number, egoFrac: number, speed: number, egoW: number, egoL: number): (number, string)
-	local planned = Flash.fotonTime(frac, speed, egoW, egoL)
-	if planned >= 2.5 then
-		-- Masih aman dekat: pakai data jauh untuk pindah pelan-pelan ke lajur yang lebih lengang
-		local now = Flash.fotonCrowd(frac, speed, egoW)
-		local bestC, bestScore = frac, now
-		for i = 0, 10 do
-			local c = i / 10
-			if Flash.fotonTime(c, speed, egoW, egoL) >= 4 then
-				local score = Flash.fotonCrowd(c, speed, egoW) + 0.8 * math.abs(c - frac)
-				if score < bestScore - 0.4 then
-					bestC, bestScore = c, score
-				end
-			end
-		end
-		Flash.foton.pick = nil
-		if bestC ~= frac then
-			local step = frac + math.clamp(bestC - frac, -0.25, 0.25)
-			if Flash.fotonTime(step, speed, egoW, egoL) >= 4 then
-				return step, "RADAR: SIAP-SIAP, CARI LAJUR LENGANG"
-			end
-		end
-		return frac, string.format("RADAR: JALUR AMAN %.1f dtk", planned)
-	end
-	local bestFrac, bestTime, bestScore = frac, planned, planned - 0.8 * math.abs(frac - egoFrac)
-	for i = 0, 10 do
-		local c = i / 10
-		local t = Flash.fotonTime(c, speed, egoW, egoL)
-		local score = t - 0.8 * math.abs(c - egoFrac)
-		if Flash.foton.pick and math.abs(c - Flash.foton.pick) < 0.05 then
-			score += 0.5 -- tidak ragu-ragu antar lajur
-		end
-		if score > bestScore then
-			bestFrac, bestTime, bestScore = c, t, score
-		end
-	end
-	if bestTime < planned + 0.6 then
-		Flash.foton.pick = nil
-		return frac, string.format("RADAR: WASPADA %.1f dtk", planned)
-	end
-	Flash.foton.pick = bestFrac
-	return bestFrac, string.format("RADAR: LAJUR %d%% (%.1f dtk)", math.floor(bestFrac * 100), bestTime)
-end
-
--- Cincin pulsa yang melebar + tiang gema di tiap kendaraan (merah = mendekat, biru = menjauh)
-function Flash.drawFoton(egoPos: Vector3, speed: number)
-	if Config.Mode ~= "FOTON" or not Config.Visual3D then
-		Flash.hideFoton()
-		return
-	end
-	local phase = (os.clock() * 1.4) % 1
-	local radius = 8 + phase * 150
-	local y = nearGroundY + 0.5
-	for i, part in ipairs(Flash.foton.ring) do
-		local a = (i - 1) / 48 * math.pi * 2
-		local b = i / 48 * math.pi * 2
-		local p = Vector3.new(egoPos.X + math.cos(a) * radius, y, egoPos.Z + math.sin(a) * radius)
-		local q = Vector3.new(egoPos.X + math.cos(b) * radius, y, egoPos.Z + math.sin(b) * radius)
-		part.Size = Vector3.new(0.35, 0.12, (q - p).Magnitude)
-		part.CFrame = CFrame.lookAt((p + q) * 0.5, q)
-		part.Transparency = 0.25 + phase * 0.7
-	end
-	local n = 0
-	for _, tr in ipairs(activeTargets) do
-		local dist = (tr.pos - egoPos).Magnitude
-		if dist < 170 and n < #Flash.foton.echo then
-			n += 1
-			local part = Flash.foton.echo[n]
-			local hit = math.clamp(1 - math.abs(dist - radius) / 30, 0, 1)
-			local height = 4 + hit * 5
-			part.Size = Vector3.new(0.5, height, 0.5)
-			part.CFrame = CFrame.new(tr.pos + Vector3.new(0, 4 + height * 0.5, 0))
-			part.Color = (speed - tr.vLong > 0) and Color3.fromRGB(255, 75, 95) or Color3.fromRGB(80, 160, 255)
-			part.Transparency = 0.55 - hit * 0.45
-		end
-	end
-	for i = n + 1, #Flash.foton.echo do
-		Flash.foton.echo[i].Transparency = 1
-	end
-end
-
 local registryAccum = 1.0
 local markaScanAccum = 1.0
 local roadScanAccum = 1.0
@@ -4917,7 +4730,6 @@ RunService.Heartbeat:Connect(function(dt: number)
 		cleanupActuator()
 		hideAll3DVisuals()
 		Flash.hideRoadRadar()
-		Flash.hideFoton()
 		cachedEgoModel = nil
 		roadFrameReady = false
 		hasLockedMainRoad = false
@@ -5033,12 +4845,6 @@ RunService.Heartbeat:Connect(function(dt: number)
 		decision = "SATSET: FULL GAS"
 	end
 
-	-- Radar jauh untuk semua mode. Mode 2 yang sedang menempel NPC target tidak diganggu.
-	if Flash.farRadar and manualSteer == 0 and not (Config.Mode == "SIDE_FARM" and sideFarmTargetModel) then
-		Flash.fotonScan(egoPos)
-		targetFrac, decision = Flash.fotonPlan(targetFrac, getCurrentEgoFrac(), egoForwardSpeed, cachedEgoW, cachedEgoL)
-	end
-
 	if Config.DrivingStyle == "FSD" and manualSteer == 0 and math.abs(roadCurvature) > 0.0008 then
 		local limit = math.max(90, math.sqrt(220 / math.abs(roadCurvature)))
 		speedTargetOverride = math.min(speedTargetOverride or getConfiguredTargetSpeed(), limit)
@@ -5068,7 +4874,6 @@ RunService.Heartbeat:Connect(function(dt: number)
 		updateVisuals(egoPos, egoForwardSpeed, cachedEgoW)
 	end
 	Flash.drawRoadRadar(egoPos, seatFwd, cachedEgoW, egoForwardSpeed, targetFrac)
-	Flash.drawFoton(egoPos, egoForwardSpeed)
 end)
 
 refreshButtons()
