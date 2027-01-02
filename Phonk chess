@@ -1,22 +1,23 @@
 -- ============================================================================
--- OMEGA CHESS BOT V13 - SERVER REMOTE EXECUTION (FORKSTUDY)
--- 100% Auto-Play, Silent Execution, No Mouse Clicks Required.
+-- OMEGA CHESS BOT V14 - THE PHANTOM EXECUTOR
+-- Completely Bypass UI & Workspace. Pure Remote Injection.
 -- ============================================================================
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CoreGui = game:GetService("CoreGui")
 local UserInputService = game:GetService("UserInputService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
-
 local LocalPlayer = Players.LocalPlayer
+
 local ChessBattle = ReplicatedStorage:WaitForChild("ChessBattle")
 
 local BotConfig = {
     AutoMove = false,
     MyColor = "w",       -- 'w' (Putih) atau 'b' (Hitam)
-    Depth = 3,           -- Kedalaman kalkulasi
+    Depth = 3,
     IsMoving = false,
-    CurrentTurn = "w",
+    LastProcessedMove = "",
+    Turn = "w",
+    CurrentFEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 }
 
 -- ============================================================================
@@ -173,25 +174,23 @@ do
 end
 
 -- ============================================================================
--- 2. PEMBACA PAPAN UI & EKSEKUTOR REMOTE
+-- 2. STATE MANAGER & FEN CONVERTER
 -- ============================================================================
-local function getBoardData(turn)
-    local ui = LocalPlayer.PlayerGui:FindFirstChild("ForkStudy")
-    if not ui then return nil, nil end
-    local boardUI = ui:FindFirstChild("Backdrop") and ui.Backdrop:FindFirstChild("Stage") and ui.Backdrop.Stage:FindFirstChild("Board")
-    if not boardUI then return nil, nil end
-    
+-- Fungsi untuk mengonversi data 'state.pos' dari game menjadi FEN
+local function convertStateToFEN(state)
+    if not state or not state.pos then return nil end
     local grid = {}
     for r=1, 8 do grid[r] = {"","","","","","","",""} end
     local files = {a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8}
     
-    -- Format UI: c1_wb, e7_bp, dll.
-    for _, child in ipairs(boardUI:GetChildren()) do
-        local f, r, c, p = string.match(child.Name, "^([a%-h])([1%-8])_([wb])([pnbqrk])")
-        if f and r and c and p then
-            local rIdx = tonumber(r)
-            local fIdx = files[f]
-            grid[rIdx][fIdx] = (c == "w") and string.upper(p) or string.lower(p)
+    for sq, pieceData in pairs(state.pos) do
+        local f = string.sub(sq, 1, 1)
+        local r = tonumber(string.sub(sq, 2, 2))
+        
+        if files[f] and r then
+            local t = pieceData.type or "p"
+            local c = pieceData.color or "w"
+            grid[r][files[f]] = (c == "w") and string.upper(t) or string.lower(t)
         end
     end
     
@@ -208,67 +207,70 @@ local function getBoardData(turn)
         if r > 1 then fen = fen .. "/" end
     end
     
-    return fen .. " " .. turn .. " KQkq - 0 1", grid
+    local turn = state.side or "w"
+    local castling = state.rights or "KQkq"
+    local ep = state.ep or "-"
+    
+    return string.format("%s %s %s %s 0 1", fen, turn, castling, ep), grid
 end
 
-local function executeMoveRemote(fromSq, toSq, grid)
-    if not fromSq or not toSq then return end
+-- Fungsi eksekusi yang membajak Event "move"
+local function fireRemoteMove(fromSq, toSq, grid, remoteId)
+    local payload = {
+        a = fromSq,
+        b = toSq,
+        id = remoteId or -1336
+    }
+    
     local fStr = string.sub(toSq, 1, 1)
     local rIdx = tonumber(string.sub(toSq, 2, 2))
     local files = {a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8}
     
-    local payload = {
-        a = fromSq,
-        b = toSq,
-        id = -996 -- ID sakti dari rekaman Anda
-    }
-    
-    -- Jika di kotak tujuan ada bidak, server memerlukan argumen 'cap'
     if grid and grid[rIdx] and grid[rIdx][files[fStr]] ~= "" then
         payload.cap = toSq
     end
-    
-    -- Tembak langsung ke server tanpa perlu menyentuh layar
+
     ChessBattle:FireServer("move", payload)
 end
 
-local function processMyTurn()
-    if BotConfig.IsMoving or not BotConfig.AutoMove then return end
-    BotConfig.IsMoving = true
+local function executeTurn(stateData, remoteId)
+    if not BotConfig.AutoMove or BotConfig.IsMoving then return end
     
-    -- Beri sedikit waktu agar animasi transisi papan UI selesai
-    task.wait(0.25)
+    local fenStr, grid = convertStateToFEN(stateData)
+    if not fenStr then return end
     
-    local fen, grid = getBoardData(BotConfig.MyColor)
-    if fen then
-        local fromSq, toSq, score = Engine.findBestMove(fen, BotConfig.Depth)
+    BotConfig.CurrentFEN = fenStr
+    BotConfig.Turn = stateData.side
+    
+    if BotConfig.Turn == BotConfig.MyColor then
+        BotConfig.IsMoving = true
+        task.wait(0.2)
+        
+        local fromSq, toSq, _ = Engine.findBestMove(fenStr, BotConfig.Depth)
         if fromSq and toSq then
-            task.wait(0.1) -- Jeda kalkulasi natural
-            executeMoveRemote(fromSq, toSq, grid)
+            task.wait(0.1)
+            fireRemoteMove(fromSq, toSq, grid, remoteId)
         end
+        
+        task.wait(0.5)
+        BotConfig.IsMoving = false
     end
-    
-    task.wait(0.5)
-    BotConfig.IsMoving = false
 end
 
--- ============================================================================
--- 3. EVENT LISTENER (MENDENGARKAN SERVER)
--- ============================================================================
+-- MENDENGARKAN EVENT DARI SERVER
 ChessBattle.OnClientEvent:Connect(function(action, data)
-    -- Jika menerima paket gerakan dari server, perbarui giliran saat ini
     if action == "move" and data and data.state then
-        BotConfig.CurrentTurn = data.state.side
+        -- Cek apakah langkah ini sama persis dengan yang terakhir kita proses
+        local moveSignature = (data.a or "") .. (data.b or "")
+        if moveSignature == BotConfig.LastProcessedMove then return end
         
-        -- Jika setelah pemain lain melangkah ternyata giliran menjadi milik kita, eksekusi
-        if BotConfig.CurrentTurn == BotConfig.MyColor and BotConfig.AutoMove then
-            task.spawn(processMyTurn)
-        end
+        BotConfig.LastProcessedMove = moveSignature
+        task.spawn(executeTurn, data.state, data.id)
     end
 end)
 
 -- ============================================================================
--- 4. ANTARMUKA PENGGUNA (UI)
+-- 3. ANTARMUKA PENGGUNA (UI)
 -- ============================================================================
 local UI = {}
 UI.Gui = Instance.new("ScreenGui", CoreGui)
@@ -283,7 +285,7 @@ Instance.new("UICorner", UI.Main).CornerRadius = UDim.new(0, 8)
 UI.Title = Instance.new("TextLabel", UI.Main)
 UI.Title.Size = UDim2.new(1, 0, 0, 40)
 UI.Title.BackgroundTransparency = 1
-UI.Title.Text = "AUTO-BOT V13 (REMOTE)"
+UI.Title.Text = "THE PHANTOM V14"
 UI.Title.TextColor3 = Color3.fromRGB(0, 255, 150)
 UI.Title.Font = Enum.Font.GothamBold
 UI.Title.TextSize = 13
@@ -308,7 +310,7 @@ local function createBtn(text, y, color, callback)
     return btn
 end
 
-local ColorBtn = createBtn("Kubu Saya: PUTIH", 75, Color3.fromRGB(100, 100, 100), function()
+local ColorBtn = createBtn("Warna Kamu: PUTIH", 75, Color3.fromRGB(100, 100, 100), function()
     BotConfig.MyColor = (BotConfig.MyColor == "w") and "b" or "w"
 end)
 
@@ -316,15 +318,15 @@ local AutoBtn = createBtn("AUTO JALAN: OFF", 120, Color3.fromRGB(180, 60, 60), f
     BotConfig.AutoMove = not BotConfig.AutoMove
 end)
 
-local ForceBtn = createBtn("JALAN SEKARANG", 165, Color3.fromRGB(45, 115, 220), function()
-    -- Memaksa bot jalan jika terlewat giliran awal
-    task.spawn(processMyTurn)
+local ForceBtn = createBtn("PANCING GILIRAN (Force Sync)", 165, Color3.fromRGB(45, 115, 220), function()
+    -- Meminta ulang status papan ke server jika bot diam saat giliran Anda
+    ChessBattle:FireServer("requestState")
 end)
 
 -- Loop Pembaruan UI
 task.spawn(function()
     while task.wait(0.1) do
-        ColorBtn.Text = "Kubu Saya: " .. (BotConfig.MyColor == "w" and "PUTIH (w)" or "HITAM (b)")
+        ColorBtn.Text = "Warna Kamu: " .. (BotConfig.MyColor == "w" and "PUTIH (w)" or "HITAM (b)")
         ColorBtn.BackgroundColor3 = (BotConfig.MyColor == "w") and Color3.fromRGB(180, 180, 180) or Color3.fromRGB(40, 40, 40)
         ColorBtn.TextColor3 = (BotConfig.MyColor == "w") and Color3.fromRGB(20, 20, 20) or Color3.fromRGB(255, 255, 255)
         
@@ -332,9 +334,9 @@ task.spawn(function()
         AutoBtn.BackgroundColor3 = BotConfig.AutoMove and Color3.fromRGB(50, 180, 80) or Color3.fromRGB(180, 60, 60)
         
         if BotConfig.IsMoving then
-            UI.Status.Text = "Sedang Jalan..."
+            UI.Status.Text = "Sedang Eksekusi..."
         else
-            UI.Status.Text = "Giliran: " .. (BotConfig.CurrentTurn == "w" and "Putih" or "Hitam")
+            UI.Status.Text = "Giliran Saat Ini: " .. (BotConfig.Turn == "w" and "Putih" or "Hitam")
         end
     end
 end)
