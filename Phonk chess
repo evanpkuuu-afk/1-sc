@@ -1,45 +1,105 @@
 -- ============================================================================
--- OMEGA CHESS BOT V11 - SCREEN CLICKER & UI SCANNER (KHUSUS FORKSTUDY)
--- Bot ini membaca UI layar secara langsung dan menyimulasikan klik jari/mouse.
+-- ROBLOX CHESS VISUAL ASSISTANT V12 (FORKSTUDY EDITION)
+-- (ANTI-REMIS + BULLET TURBO + 2D RADAR + PRECISION AUTO-CLICK)
 -- ============================================================================
 local Players = game:GetService("Players")
 local CoreGui = game:GetService("CoreGui")
 local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
-local LocalPlayer = Players.LocalPlayer
+local GuiService = game:GetService("GuiService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 
-local BotConfig = {
-    AutoMove = false,
-    MyColor = "w",       -- 'w' (Putih) atau 'b' (Hitam)
-    FlipBoard = false,   -- False = Putih di bawah, True = Hitam di bawah
-    Depth = 3,           -- Kedalaman berpikir (3 sangat cepat & akurat untuk auto-jalan)
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local State = {
+    Enabled = true,
+    AntiDraw = true,        
+    BulletMode = true,      
+    AutoMove = false,        
+    MoveDelay = 0.08,       
+    MyColor = "w",          
+    FlipBoard = false,      
+    FutureSteps = 6,        
+    EnemyRadar = false,     
+    LocalDepth = 4,
+    SearchId = 0,
+    LastTurnHash = "",
+    Turn = "w",
     IsMoving = false,
-    Turn = "w",          -- Pelacak giliran otomatis
-    LastFen = ""
+    GameHashes = {},        
+    LastRecordedHash = nil,
 }
 
 -- ============================================================================
--- 1. ENGINE CATUR LOKAL (Luafish bit32 Core)
+-- BAGIAN 1: BUKU PEMBUKAAN & ENGINE LOKAL (LUAFISH BIT32 CORE)
 -- ============================================================================
-local Engine = {}
+local OPENING_BOOK = {
+    ["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq"] = { "e2e4", "e7e5", "g1f3", "b8c6", "f1b5" },
+    ["rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq"] = { "c7c5", "g1f3", "d7d6", "d2d4" },
+    ["rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq"] = { "g8f6", "c2c4", "e7e6" },
+}
+
+local LocalEngine = {}
 do
     local band, bor, bxor = bit32.band, bit32.bor, bit32.bxor
     local lshift, rshift = bit32.lshift, bit32.rshift
     local floor, abs = math.floor, math.abs
-    local INF, MATE = 32000, 30000
+    local OFF = 99
+    local INF, MATE, MAXPLY = 32000, 30000, 64
+    local MATE_BOUND = MATE - MAXPLY - 28
+    local CONTEMPT_PENALTY = 450 
+
     local board = {}
-    local side, kingSq = 1, { [1] = 25, [-1] = 95 }
-    local sp, stCap = 0, {}
+    local side, castle, ep, half, hash = 1, 0, 0, 0, 0
+    local rootSide = 1
+    local kingSq = { [1] = 25, [-1] = 95 }
+    local sp = 0
+    local stCap, stCastle, stEp, stHalf, stHash = {}, {}, {}, {}, {}
+
     local KN = { -21, -19, -12, -8, 8, 12, 19, 21 }
     local KG = { -11, -10, -9, -1, 1, 9, 10, 11 }
     local BD = { -11, -9, 9, 11 }
     local RD = { -10, -1, 1, 10 }
+    
+    local cMask = {}
+    for i = 0, 119 do cMask[i] = 15 end
+    cMask[25] = 12; cMask[21] = 13; cMask[28] = 14
+    cMask[95] = 3;  cMask[91] = 7;  cMask[98] = 11
+
+    local seed = 0x9E3779B9
+    local function rnd()
+        seed = bxor(seed, lshift(seed, 13)); seed = bxor(seed, rshift(seed, 17)); seed = bxor(seed, lshift(seed, 5))
+        return seed
+    end
+
+    local Z, zEp, zCastle = {}, {}, {}
+    for i = 1, 13 do Z[i] = {}; for sq = 0, 119 do Z[i][sq] = rnd() end end
+    for sq = 0, 119 do zEp[sq] = rnd() end
+    for i = 0, 15 do zCastle[i] = rnd() end
+    local zSide = rnd()
+
+    local function computeHash()
+        local h = 0
+        for r = 2, 9 do
+            for sq = r * 10 + 1, r * 10 + 8 do
+                local p = board[sq]
+                if p ~= 0 then h = bxor(h, Z[p + 7][sq]) end
+            end
+        end
+        if side == -1 then h = bxor(h, zSide) end
+        h = bxor(h, zCastle[castle])
+        if ep ~= 0 then h = bxor(h, zEp[ep]) end
+        hash = h
+    end
+
     local PIECE = { P = 1, N = 2, B = 3, R = 4, Q = 5, K = 6, p = -1, n = -2, b = -3, r = -4, q = -5, k = -6 }
 
-    function Engine.setFen(fen)
-        for i = 0, 119 do board[i] = 99 end
+    local function setFen(fen)
+        for i = 0, 119 do board[i] = OFF end
         for r = 2, 9 do for f = 1, 8 do board[r * 10 + f] = 0 end end
-        local placement, stm = fen:match("^(%S+)%s+(%S+)")
+        local placement, stm, cast, eps, hm = fen:match("^(%S+)%s+(%S+)%s*(%S*)%s*(%S*)%s*(%S*)")
         if not placement then return false end
         local rank, file = 8, 1
         for c in placement:gmatch(".") do
@@ -47,16 +107,28 @@ do
             elseif c:match("%d") then file = file + tonumber(c)
             else
                 local p = PIECE[c]
-                if p then
-                    local sq = (rank + 1) * 10 + file
-                    board[sq] = p
-                    if p == 6 then kingSq[1] = sq elseif p == -6 then kingSq[-1] = sq end
-                    file = file + 1
-                end
+                if not p then return false end
+                local sq = (rank + 1) * 10 + file
+                board[sq] = p
+                if p == 6 then kingSq[1] = sq elseif p == -6 then kingSq[-1] = sq end
+                file = file + 1
             end
         end
         side = (stm == "b") and -1 or 1
+        castle = 0
+        if cast:find("K") then castle = bor(castle, 1) end
+        if cast:find("Q") then castle = bor(castle, 2) end
+        if cast:find("k") then castle = bor(castle, 4) end
+        if cast:find("q") then castle = bor(castle, 8) end
+        ep = 0
+        if eps ~= "" and eps ~= "-" then ep = (tonumber(eps:sub(2, 2)) + 1) * 10 + (eps:byte(1) - 96) end
+        half = tonumber(hm) or 0; sp = 0; computeHash()
         return true
+    end
+
+    local function getDrawScore()
+        if not State.AntiDraw then return 0 end
+        return (side == rootSide) and -CONTEMPT_PENALTY or CONTEMPT_PENALTY
     end
 
     local function evaluate()
@@ -65,7 +137,7 @@ do
             for sq = r * 10 + 1, r * 10 + 8 do
                 local p = board[sq]
                 if p ~= 0 then
-                    local v = (abs(p)==1) and 100 or (abs(p)<=3) and 300 or (abs(p)==4) and 500 or (abs(p)==5) and 900 or 20000
+                    local v = (abs(p)==1) and 100 or (abs(p)<=3) and 320 or (abs(p)==4) and 500 or (abs(p)==5) and 900 or 20000
                     score = score + ((p > 0) and v or -v)
                 end
             end
@@ -90,7 +162,7 @@ do
         return false
     end
 
-    local function genMoves(ml)
+    local function genMoves(ml, caps)
         local n, s = 0, side
         for r = 2, 9 do
             for f = 1, 8 do
@@ -99,23 +171,24 @@ do
                 if t > 0 then
                     if t == 1 then
                         local dir = s * 10
-                        if board[sq + dir] == 0 then n = n + 1; ml[n] = bor(sq, lshift(sq + dir, 7)) end
+                        if board[sq + dir] == 0 and not caps then n = n + 1; ml[n] = bor(sq, lshift(sq + dir, 7)) end
                         for k = -1, 1, 2 do
                             local c = board[sq + dir + k]
-                            if c ~= 99 and c * s < 0 then n = n + 1; ml[n] = bor(sq, lshift(sq + dir + k, 7)) end
+                            if c ~= OFF and c * s < 0 then n = n + 1; ml[n] = bor(sq, lshift(sq + dir + k, 7)) end
                         end
                     elseif t == 2 or t == 6 then
                         local dirs = (t == 2) and KN or KG
                         for k = 1, 8 do
                             local to = sq + dirs[k]; local c = board[to]
-                            if c == 0 or (c ~= 99 and c * s < 0) then n = n + 1; ml[n] = bor(sq, lshift(to, 7)) end
+                            if c == 0 and not caps then n = n + 1; ml[n] = bor(sq, lshift(to, 7))
+                            elseif c ~= OFF and c * s < 0 then n = n + 1; ml[n] = bor(sq, lshift(to, 7)) end
                         end
                     else
                         local dirs, cnt = (t == 3) and BD or ((t == 4) and RD or KG), (t == 5) and 8 or 4
                         for k = 1, cnt do
                             local d = dirs[k]; local to = sq + d; local c = board[to]
-                            while c == 0 do n = n + 1; ml[n] = bor(sq, lshift(to, 7)); to = to + d; c = board[to] end
-                            if c ~= 99 and c * s < 0 then n = n + 1; ml[n] = bor(sq, lshift(to, 7)) end
+                            while c == 0 do if not caps then n = n + 1; ml[n] = bor(sq, lshift(to, 7)) end; to = to + d; c = board[to] end
+                            if c ~= OFF and c * s < 0 then n = n + 1; ml[n] = bor(sq, lshift(to, 7)) end
                         end
                     end
                 end
@@ -138,243 +211,421 @@ do
         board[from] = p; board[to] = stCap[sp]
         if abs(p) == 6 then kingSq[side] = from end
     end
+    
+    local function tryMove(m)
+        makeMove(m)
+        local inCheck = attacked(kingSq[-side], side)
+        unmakeMove(m)
+        return not inCheck
+    end
 
-    local function search(depth, alpha, beta)
+    local TTSIZE = lshift(1, 15)
+    local ttKey, ttMv = {}, {}
+    local nodes = 0
+
+    local function search(depth, alpha, beta, ply)
         if depth <= 0 then return evaluate() end
+        nodes = nodes + 1
+        
         local ml, bestScore, legal, bestMove = {}, -INF, 0, 0
-        local n = genMoves(ml)
+        local n = genMoves(ml, false)
         for i = 1, n do
             local m = ml[i]
             makeMove(m)
-            if not attacked(kingSq[-side], side) then -- note: side has been flipped
+            if not attacked(kingSq[-side], side) then
                 legal = legal + 1
-                local score = -search(depth - 1, -beta, -alpha)
+                local score = -search(depth - 1, -beta, -alpha, ply + 1)
                 if score > bestScore then bestScore = score; bestMove = m end
                 if score > alpha then alpha = score end
             end
             unmakeMove(m)
             if alpha >= beta then break end
         end
-        if legal == 0 then return attacked(kingSq[side], -side) and -MATE or 0 end
-        return bestScore, bestMove
+        if legal == 0 then return attacked(kingSq[side], -side) and -MATE + ply or getDrawScore() end
+        local idx = hash % TTSIZE
+        ttKey[idx] = hash; ttMv[idx] = bestMove
+        return bestScore
     end
 
-    function Engine.findBestMove(fen, depth)
-        if not Engine.setFen(fen) then return nil end
-        local score, bestMove = search(depth, -INF, INF)
-        if bestMove and bestMove ~= 0 then
-            local from = band(bestMove, 127); local to = band(rshift(bestMove, 7), 127)
-            local function sqName(sq) return string.char(96 + (sq % 10)) .. tostring(floor(sq / 10) - 1) end
-            return sqName(from), sqName(to), score
+    local function sqName(sq) return string.char(96 + (sq % 10)) .. tostring(floor(sq / 10) - 1) end
+
+    function LocalEngine.FindBestLine(fen, maxDepth)
+        if not setFen(fen) then return nil, nil end
+        rootSide = side
+        
+        local fenKey = string.match(fen, "^(%S+%s+%S+%s+%S+)")
+        if fenKey and OPENING_BOOK[fenKey] then
+            return OPENING_BOOK[fenKey], "+0.30 (Book)"
         end
-        return nil
+
+        nodes = 0
+        local score = search(maxDepth, -INF, INF, 0)
+        
+        local pv = {}
+        for _=1, State.FutureSteps do
+            local idx = hash % TTSIZE
+            if ttKey[idx] ~= hash then break end
+            local m = ttMv[idx]
+            if not m or m == 0 or not tryMove(m) then break end
+            local sStr = sqName(band(m, 127)) .. sqName(band(rshift(m, 7), 127))
+            table.insert(pv, sStr)
+            makeMove(m)
+        end
+        for _=1, #pv do unmakeMove(0) end -- Restore state
+        
+        if #pv == 0 then return "NONE", "0.00" end
+        local evalText = (score >= MATE_BOUND) and "M"..(floor((MATE-score+1)/2)) or (score <= -MATE_BOUND) and "-M"..(floor((MATE+score)/2)) or string.format("%.2f", score/100)
+        return pv, evalText
     end
 end
 
 -- ============================================================================
--- 2. UI SCANNER & VIRTUAL CLICKER
+-- BAGIAN 2: UI MAINFRAME V12 (Identik dengan riwayat obrolan lama)
 -- ============================================================================
-local function getBoardData()
+local oldGui = CoreGui:FindFirstChild("ChessAssistantUI")
+if oldGui then oldGui:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ChessAssistantUI"
+ScreenGui.Parent = CoreGui
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 290, 0, 476)
+MainFrame.Position = UDim2.new(0, 20, 0.5, -238)
+MainFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 27)
+MainFrame.BorderSizePixel = 0
+MainFrame.Parent = ScreenGui
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIStroke", MainFrame).Color = Color3.fromRGB(60, 70, 90)
+
+local dragging, dragInput, dragStart, startPos
+MainFrame.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true; dragStart = input.Position; startPos = MainFrame.Position
+        input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
+    end
+end)
+MainFrame.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement then dragInput = input end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        local delta = input.Position - dragStart
+        MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+local Title = Instance.new("TextLabel", MainFrame)
+Title.Size = UDim2.new(1, -20, 0, 24)
+Title.Position = UDim2.new(0, 10, 0, 4)
+Title.BackgroundTransparency = 1
+Title.Text = "CHESS AUTO-BOT V12 (FORKSTUDY)"
+Title.TextColor3 = Color3.fromRGB(0, 255, 145)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 13
+
+local StatusLabel = Instance.new("TextLabel", MainFrame)
+StatusLabel.Size = UDim2.new(1, -20, 0, 26)
+StatusLabel.Position = UDim2.new(0, 10, 0, 30)
+StatusLabel.BackgroundColor3 = Color3.fromRGB(30, 34, 45)
+StatusLabel.Text = "Status: Menunggu Permainan..."
+StatusLabel.TextColor3 = Color3.fromRGB(225, 225, 230)
+StatusLabel.Font = Enum.Font.GothamSemibold
+StatusLabel.TextSize = 11
+Instance.new("UICorner", StatusLabel).CornerRadius = UDim.new(0, 6)
+
+local PlanBox = Instance.new("Frame", MainFrame)
+PlanBox.Size = UDim2.new(1, -20, 0, 96)
+PlanBox.Position = UDim2.new(0, 10, 0, 60)
+PlanBox.BackgroundColor3 = Color3.fromRGB(25, 28, 37)
+Instance.new("UICorner", PlanBox).CornerRadius = UDim.new(0, 6)
+Instance.new("UIStroke", PlanBox).Color = Color3.fromRGB(50, 58, 76)
+
+local SequenceLabel = Instance.new("TextLabel", PlanBox)
+SequenceLabel.Size = UDim2.new(1, -12, 0, 38)
+SequenceLabel.Position = UDim2.new(0, 6, 0, 4)
+SequenceLabel.BackgroundTransparency = 1
+SequenceLabel.Text = "Masa Depan: -"
+SequenceLabel.TextColor3 = Color3.fromRGB(130, 215, 255)
+SequenceLabel.Font = Enum.Font.GothamBold
+SequenceLabel.TextSize = 10
+SequenceLabel.TextWrapped = true
+SequenceLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+local CausalityLabel = Instance.new("TextLabel", PlanBox)
+CausalityLabel.Size = UDim2.new(1, -12, 0, 48)
+CausalityLabel.Position = UDim2.new(0, 6, 0, 44)
+CausalityLabel.BackgroundTransparency = 1
+CausalityLabel.Text = "Kausalitas: Engine siap beraksi."
+CausalityLabel.TextColor3 = Color3.fromRGB(255, 220, 130)
+CausalityLabel.Font = Enum.Font.Gotham
+CausalityLabel.TextSize = 10
+CausalityLabel.TextWrapped = true
+CausalityLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+local function createBtn(text, y, color)
+    local btn = Instance.new("TextButton", MainFrame)
+    btn.Size = UDim2.new(1, -20, 0, 25)
+    btn.Position = UDim2.new(0, 10, 0, y)
+    btn.BackgroundColor3 = color; btn.Text = text
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamSemibold; btn.TextSize = 11
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    return btn
+end
+
+local BulletBtn   = createBtn("Mode Waktu: BULLET TURBO (0.12s)", 162, Color3.fromRGB(215, 125, 25))
+local AutoMoveBtn = createBtn("AUTO JALAN: OFF (Manual)", 191, Color3.fromRGB(165, 95, 45))
+local AntiDrawBtn = createBtn("ANTI-REMIS (No Draw): ON", 220, Color3.fromRGB(190, 60, 120))
+local ColorBtn    = createBtn("Warna Kamu: PUTIH (w)", 249, Color3.fromRGB(65, 75, 95))
+local FutureBtn   = createBtn("Proyeksi Papan: 6 LANGKAH", 278, Color3.fromRGB(35, 135, 165))
+local RadarBtn    = createBtn("Radar Lawan: OFF", 307, Color3.fromRGB(70, 80, 100))
+local FlipBtn     = createBtn("Posisi Papan: NORMAL", 336, Color3.fromRGB(65, 75, 95))
+local ScanBtn     = createBtn("SINKRONKAN GILIRAN (Jalan Sekarang)", 394, Color3.fromRGB(45, 115, 220))
+
+local function setStatus(msg, color)
+    StatusLabel.Text = msg; StatusLabel.TextColor3 = color or Color3.fromRGB(225, 225, 230)
+end
+
+-- ============================================================================
+-- BAGIAN 3: 2D RADAR VISUALIZER & UI SCANNER (ADAPTOR FORKSTUDY)
+-- ============================================================================
+local RadarCanvas = Instance.new("Frame", ScreenGui)
+RadarCanvas.Name = "RadarCanvas"
+RadarCanvas.BackgroundTransparency = 1
+RadarCanvas.Size = UDim2.new(1, 0, 1, 0)
+RadarCanvas.ZIndex = 100
+
+local function clearRadar()
+    RadarCanvas:ClearAllChildren()
+end
+
+local function draw2DLine(p1, p2, color, step)
+    local line = Instance.new("Frame", RadarCanvas)
+    line.BackgroundColor3 = color
+    line.BorderSizePixel = 0
+    line.AnchorPoint = Vector2.new(0.5, 0.5)
+    
+    local dist = (p2 - p1).Magnitude
+    local angle = math.deg(math.atan2(p2.Y - p1.Y, p2.X - p1.X))
+    
+    line.Size = UDim2.new(0, dist, 0, 4)
+    line.Position = UDim2.new(0, (p1.X + p2.X)/2, 0, (p1.Y + p2.Y)/2)
+    line.Rotation = angle
+    
+    local lbl = Instance.new("TextLabel", line)
+    lbl.Size = UDim2.new(0, 60, 0, 20)
+    lbl.Position = UDim2.new(0.5, -30, 0, -25)
+    lbl.BackgroundTransparency = 0.3
+    lbl.BackgroundColor3 = Color3.fromRGB(20,20,20)
+    lbl.Text = tostring(step)
+    lbl.TextColor3 = color
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 10
+    lbl.Rotation = -angle
+    Instance.new("UICorner", lbl).CornerRadius = UDim.new(0, 4)
+end
+
+local function getBoardUI()
     local fork = LocalPlayer.PlayerGui:FindFirstChild("ForkStudy")
-    if not fork then return nil, nil end
-    local boardUI = fork:FindFirstChild("Backdrop") and fork.Backdrop:FindFirstChild("Stage") and fork.Backdrop.Stage:FindFirstChild("Board")
-    if not boardUI then return nil, nil end
-    
-    local boardGrid = {}
-    for r = 1, 8 do boardGrid[r] = {"","","","","","","",""} end
-    local pieceMap = {p="p", n="n", kn="n", b="b", r="r", q="q", k="k"}
-    local files = {a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8}
-    
-    local count = 0
-    -- Membaca pola elemen UI game, contoh: "e7_bp" (Pion hitam di E7)
-    for _, child in ipairs(boardUI:GetChildren()) do
-        local fStr, rStr, cStr, pStr = string.match(child.Name, "^([a%-h])([1%-8])_([wb])(%a+)")
-        if fStr and rStr and cStr and pStr then
-            local pChar = pieceMap[string.lower(pStr)]
-            if pChar then
-                local rIdx = tonumber(rStr)
-                local fIdx = files[fStr]
-                boardGrid[rIdx][fIdx] = (cStr == "w") and string.upper(pChar) or string.lower(pChar)
-                count = count + 1
-            end
-        end
+    if fork and fork:FindFirstChild("Backdrop") and fork.Backdrop:FindFirstChild("Stage") then
+        return fork.Backdrop.Stage:FindFirstChild("Board")
     end
-    if count == 0 then return nil, nil end
-    
-    local fenStr = ""
-    for r = 8, 1, -1 do
-        local empty = 0
-        for f = 1, 8 do
-            if boardGrid[r][f] == "" then empty = empty + 1 else
-                if empty > 0 then fenStr = fenStr .. tostring(empty); empty = 0 end
-                fenStr = fenStr .. boardGrid[r][f]
-            end
-        end
-        if empty > 0 then fenStr = fenStr .. tostring(empty) end
-        if r > 1 then fenStr = fenStr .. "/" end
-    end
-    return fenStr, boardUI
+    return nil
 end
 
-local function clickSquare(boardUI, sqName)
-    local fStr = string.sub(sqName, 1, 1)
-    local rStr = tonumber(string.sub(sqName, 2, 2))
-    local files = {a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8}
-    local fIdx = files[fStr]
-    local rIdx = rStr
+local function getSquareCenter(boardUI, sqName)
+    local file = sqName:byte(1) - 96
+    local rank = tonumber(sqName:sub(2, 2))
     
     local absPos = boardUI.AbsolutePosition
     local absSize = boardUI.AbsoluteSize
     local cellW = absSize.X / 8
     local cellH = absSize.Y / 8
     
-    local gridX, gridY
-    if BotConfig.FlipBoard then
-        gridX = 8 - fIdx
-        gridY = rIdx - 1
-    else
-        gridX = fIdx - 1
-        gridY = 8 - rIdx
+    local gridX = file - 1
+    local gridY = 8 - rank
+    
+    if State.FlipBoard then
+        gridX = 8 - file; gridY = rank - 1
     end
     
-    local targetX = absPos.X + (gridX * cellW) + (cellW / 2)
-    local targetY = absPos.Y + (gridY * cellH) + (cellH / 2)
+    local guiInset = GuiService:GetGuiInset()
+    -- Pixel koordinat tepat tengah kotak ditambah koreksi TopBar
+    local x = absPos.X + (gridX * cellW) + (cellW / 2)
+    local y = absPos.Y + (gridY * cellH) + (cellH / 2) + guiInset.Y
     
-    -- Simulasi sentuhan natural ke layar
-    VirtualInputManager:SendMouseButtonEvent(targetX, targetY, 0, true, game, 1)
-    task.wait(0.05)
-    VirtualInputManager:SendMouseButtonEvent(targetX, targetY, 0, false, game, 1)
+    return Vector2.new(x, y)
 end
 
--- ============================================================================
--- 3. PEMBUATAN UI KONTROL BOT
--- ============================================================================
-local UI = {}
-UI.Gui = Instance.new("ScreenGui", CoreGui)
-UI.Gui.Name = "ForkStudyAutoBot"
-
-UI.Main = Instance.new("Frame", UI.Gui)
-UI.Main.Size = UDim2.new(0, 240, 0, 260)
-UI.Main.Position = UDim2.new(0, 20, 0.5, -130)
-UI.Main.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
-Instance.new("UICorner", UI.Main).CornerRadius = UDim.new(0, 8)
-
-UI.Title = Instance.new("TextLabel", UI.Main)
-UI.Title.Size = UDim2.new(1, 0, 0, 40)
-UI.Title.BackgroundTransparency = 1
-UI.Title.Text = "AUTO-CLICKER V11"
-UI.Title.TextColor3 = Color3.fromRGB(0, 255, 150)
-UI.Title.Font = Enum.Font.GothamBold
-UI.Title.TextSize = 14
-
-UI.Status = Instance.new("TextLabel", UI.Main)
-UI.Status.Size = UDim2.new(1, -20, 0, 30)
-UI.Status.Position = UDim2.new(0, 10, 0, 40)
-UI.Status.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
-UI.Status.Text = "Siap Digunakan!"
-UI.Status.TextColor3 = Color3.fromRGB(200, 200, 200)
-UI.Status.Font = Enum.Font.Gotham
-UI.Status.TextSize = 12
-
-local function createBtn(text, y, color, callback)
-    local btn = Instance.new("TextButton", UI.Main)
-    btn.Size = UDim2.new(1, -20, 0, 35); btn.Position = UDim2.new(0, 10, 0, y)
-    btn.BackgroundColor3 = color; btn.Text = text; btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    btn.Font = Enum.Font.GothamSemibold; btn.TextSize = 11
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-    btn.MouseButton1Click:Connect(callback)
-    return btn
-end
-
-local ColorBtn = createBtn("Warna Bot: PUTIH", 80, Color3.fromRGB(80, 80, 80), function()
-    BotConfig.MyColor = (BotConfig.MyColor == "w") and "b" or "w"
-    -- Biasanya jika main Hitam, papan terbalik
-    BotConfig.FlipBoard = (BotConfig.MyColor == "b")
-end)
-
-local FlipBtn = createBtn("Posisi: NORMAL (Putih Bawah)", 120, Color3.fromRGB(60, 100, 160), function()
-    BotConfig.FlipBoard = not BotConfig.FlipBoard
-end)
-
-local AutoBtn = createBtn("AUTO JALAN: OFF", 160, Color3.fromRGB(180, 60, 60), function()
-    BotConfig.AutoMove = not BotConfig.AutoMove
-end)
-
-local ForceBtn = createBtn("JALAN SEKARANG (SINKRON)", 200, Color3.fromRGB(200, 120, 40), function()
-    BotConfig.Turn = BotConfig.MyColor
-    BotConfig.LastFen = "" -- Paksa scan ulang
-end)
-
--- UI Update Loop
-task.spawn(function()
-    while task.wait(0.2) do
-        ColorBtn.Text = "Warna Bot: " .. (BotConfig.MyColor == "w" and "PUTIH" or "HITAM")
-        FlipBtn.Text = "Posisi: " .. (BotConfig.FlipBoard and "DIBALIK (Hitam Bawah)" or "NORMAL (Putih Bawah)")
-        AutoBtn.Text = "AUTO JALAN: " .. (BotConfig.AutoMove and "ON" or "OFF")
-        AutoBtn.BackgroundColor3 = BotConfig.AutoMove and Color3.fromRGB(50, 180, 80) or Color3.fromRGB(180, 60, 60)
-    end
-end)
-
--- Bikin UI bisa digeser
-local dragging, dragStart, startPos
-UI.Main.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
-        dragging = true; dragStart = input.Position; startPos = UI.Main.Position
-        input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
-    end
-end)
-UserInputService.InputChanged:Connect(function(input)
-    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-        local delta = input.Position - dragStart
-        UI.Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-    end
-end)
-
--- ============================================================================
--- 4. KECERDASAN DETEKSI GILIRAN & KLIK OTOMATIS
--- ============================================================================
-local initialFenStr = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
-
-task.spawn(function()
-    while task.wait(0.3) do
-        if not BotConfig.AutoMove or BotConfig.IsMoving then continue end
+local function drawRadarSequence(pvMoves, isEnemy)
+    clearRadar()
+    local boardUI = getBoardUI()
+    if not boardUI then return end
+    
+    local colors = {
+        Color3.fromRGB(255, 210, 0), Color3.fromRGB(255, 75, 75),
+        Color3.fromRGB(80, 180, 255), Color3.fromRGB(210, 110, 255),
+        Color3.fromRGB(120, 255, 210), Color3.fromRGB(255, 140, 190)
+    }
+    
+    local limit = isEnemy and 2 or State.FutureSteps
+    for i = 1, math.min(#pvMoves, limit) do
+        local m = pvMoves[i]
+        local fSq, tSq = string.sub(m, 1, 2), string.sub(m, 3, 4)
+        local p1 = getSquareCenter(boardUI, fSq)
+        local p2 = getSquareCenter(boardUI, tSq)
         
-        local fenStr, boardUI = getBoardData()
-        if fenStr and fenStr ~= BotConfig.LastFen then
-            BotConfig.LastFen = fenStr
+        local col = isEnemy and Color3.fromRGB(255, 50, 50) or colors[i]
+        draw2DLine(p1, p2, col, isEnemy and "Ancaman!" or i..".Kamu")
+    end
+end
+
+-- ============================================================================
+-- BAGIAN 4: PEMINDAI FEN (BACA NAMA UI SEPERTI e7_bp) & AUTO MOVER
+-- ============================================================================
+local function getFEN()
+    local boardUI = getBoardUI()
+    if not boardUI then return nil end
+    
+    local grid = {}
+    for r=1, 8 do grid[r] = {"","","","","","","",""} end
+    local pMap = {p="p", n="n", b="b", r="r", q="q", k="k"}
+    local files = {a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8}
+    
+    for _, child in ipairs(boardUI:GetChildren()) do
+        local f, r, c, p = string.match(child.Name, "^([a%-h])([1%-8])_([wb])(%a+)")
+        if f and r and c and p then
+            local pc = pMap[string.lower(p)]
+            if pc then
+                grid[tonumber(r)][files[f]] = (c == "w") and string.upper(pc) or string.lower(pc)
+            end
+        end
+    end
+    
+    local fen = ""
+    for r=8, 1, -1 do
+        local empty = 0
+        for f=1, 8 do
+            if grid[r][f] == "" then empty = empty + 1 else
+                if empty > 0 then fen = fen .. tostring(empty); empty = 0 end
+                fen = fen .. grid[r][f]
+            end
+        end
+        if empty > 0 then fen = fen .. tostring(empty) end
+        if r > 1 then fen = fen .. "/" end
+    end
+    return fen .. " " .. State.Turn .. " KQkq - 0 1"
+end
+
+local function executeVirtualClick(sqName)
+    local boardUI = getBoardUI()
+    if not boardUI then return end
+    local pos = getSquareCenter(boardUI, sqName)
+    
+    VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+    task.wait(0.04)
+    VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+end
+
+-- ============================================================================
+-- BAGIAN 5: SIKLUS PERMAINAN UTAMA
+-- ============================================================================
+local function runAnalysis(fen, isEnemyRadar)
+    local pvMoves, eval = LocalEngine.FindBestLine(fen, State.LocalDepth)
+    if pvMoves and pvMoves ~= "NONE" then
+        drawRadarSequence(pvMoves, isEnemyRadar)
+        
+        local parts = {}
+        for i, m in ipairs(pvMoves) do table.insert(parts, string.upper(m:sub(1,2)) .. ">" .. string.upper(m:sub(3,4))) end
+        SequenceLabel.Text = "Alur: " .. table.concat(parts, " | ")
+        CausalityLabel.Text = "Evaluasi Engine: " .. eval .. (State.AntiDraw and " (Anti-Remis Aktif)" or "")
+        
+        if not isEnemyRadar and State.AutoMove then
+            State.IsMoving = true
+            local m = pvMoves[1]
+            task.wait(State.BulletMode and 0.1 or 0.6)
+            executeVirtualClick(string.sub(m, 1, 2))
+            task.wait(0.15)
+            executeVirtualClick(string.sub(m, 3, 4))
+            State.IsMoving = false
+        end
+    else
+        SequenceLabel.Text = "Alur: Skakmat / Remis"
+        clearRadar()
+    end
+end
+
+-- Event Tombol
+AutoMoveBtn.MouseButton1Click:Connect(function()
+    State.AutoMove = not State.AutoMove
+    AutoMoveBtn.Text = "AUTO JALAN: " .. (State.AutoMove and "ON (Otomatis)" or "OFF (Manual)")
+    AutoMoveBtn.BackgroundColor3 = State.AutoMove and Color3.fromRGB(0, 175, 110) or Color3.fromRGB(165, 95, 45)
+end)
+
+ColorBtn.MouseButton1Click:Connect(function()
+    if State.MyColor == "w" then State.MyColor = "b"; ColorBtn.Text = "Warna Kamu: HITAM (b)"; State.FlipBoard = true
+    else State.MyColor = "w"; ColorBtn.Text = "Warna Kamu: PUTIH (w)"; State.FlipBoard = false end
+    FlipBtn.Text = "Posisi Papan: " .. (State.FlipBoard and "DIBALIK" or "NORMAL")
+    State.LastTurnHash = ""
+end)
+
+FlipBtn.MouseButton1Click:Connect(function()
+    State.FlipBoard = not State.FlipBoard
+    FlipBtn.Text = "Posisi Papan: " .. (State.FlipBoard and "DIBALIK" or "NORMAL")
+end)
+
+RadarBtn.MouseButton1Click:Connect(function()
+    State.EnemyRadar = not State.EnemyRadar
+    RadarBtn.Text = State.EnemyRadar and "Radar Lawan: ON" or "Radar Lawan: OFF"
+    RadarBtn.BackgroundColor3 = State.EnemyRadar and Color3.fromRGB(165, 75, 95) or Color3.fromRGB(70, 80, 100)
+    if not State.EnemyRadar then clearRadar() end
+end)
+
+ScanBtn.MouseButton1Click:Connect(function()
+    State.Turn = State.MyColor
+    State.LastTurnHash = ""
+    setStatus("Giliran disinkronkan paksa!", Color3.fromRGB(200, 120, 40))
+end)
+
+BulletBtn.MouseButton1Click:Connect(function()
+    State.BulletMode = not State.BulletMode
+    BulletBtn.Text = State.BulletMode and "Mode Waktu: BULLET TURBO (0.12s)" or "Mode Waktu: STANDAR"
+    BulletBtn.BackgroundColor3 = State.BulletMode and Color3.fromRGB(215, 125, 25) or Color3.fromRGB(55, 115, 145)
+end)
+
+AntiDrawBtn.MouseButton1Click:Connect(function()
+    State.AntiDraw = not State.AntiDraw
+    AntiDrawBtn.Text = State.AntiDraw and "ANTI-REMIS (No Draw): ON" or "ANTI-REMIS: OFF"
+    AntiDrawBtn.BackgroundColor3 = State.AntiDraw and Color3.fromRGB(190, 60, 120) or Color3.fromRGB(70, 80, 100)
+end)
+
+-- Main Loop
+task.spawn(function()
+    local initialFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+    while task.wait(0.2) do
+        if State.IsMoving then continue end
+        local fen = getFEN()
+        if fen and fen ~= State.LastTurnHash then
+            State.LastTurnHash = fen
             
-            -- Penentu Giliran Otomatis dari perubahan posisi papan
-            if fenStr == initialFenStr then
-                BotConfig.Turn = "w"
+            if string.match(fen, "^rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR") then
+                State.Turn = "w"
             else
-                BotConfig.Turn = (BotConfig.Turn == "w") and "b" or "w"
+                State.Turn = (State.Turn == "w") and "b" or "w"
             end
             
-            if BotConfig.Turn == BotConfig.MyColor then
-                BotConfig.IsMoving = true
-                UI.Status.Text = "Memikirkan Langkah..."
-                
-                local fullFen = fenStr .. " " .. BotConfig.Turn .. " KQkq - 0 1"
-                task.wait(0.2) -- Jeda biar tidak terlalu robotik
-                local fromSq, toSq, score = Engine.findBestMove(fullFen, BotConfig.Depth)
-                
-                if fromSq and toSq then
-                    UI.Status.Text = "Auto Klik: " .. fromSq .. " -> " .. toSq
-                    
-                    -- KLIK VIRTUAL KE LAYAR (100% Anti-Cheat / Natural)
-                    clickSquare(boardUI, fromSq)
-                    task.wait(0.15)
-                    clickSquare(boardUI, toSq)
-                    
-                    -- Papan akan berganti posisi otomatis dan loop ini mereset giliran ke lawan.
-                else
-                    UI.Status.Text = "Skakmat / Permainan Selesai"
-                end
-                
-                task.wait(0.6)
-                BotConfig.IsMoving = false
+            if State.Turn == State.MyColor then
+                setStatus("Giliran Kamu! Memproses...", Color3.fromRGB(0, 255, 145))
+                runAnalysis(fen, false)
             else
-                UI.Status.Text = "Giliran Lawan (" .. string.upper(BotConfig.Turn) .. ")"
+                setStatus("Giliran Lawan (" .. string.upper(State.Turn) .. ")", Color3.fromRGB(255, 130, 85))
+                if State.EnemyRadar then
+                    runAnalysis(fen, true)
+                else
+                    clearRadar()
+                end
             end
         end
     end
