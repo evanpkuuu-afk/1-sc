@@ -3869,6 +3869,76 @@ Flash.zones = {
 }
 
 -- Mengembalikan arah setir, batas kecepatan, dan nama zona kalau mobil ada di zona beton
+-- HINDARI POLISI/NPC saat di jalur rute: geser ke samping, gas tetap
+Flash.dodgeOffset = 0
+Flash.dodgeLanes = { 0, -8, 8, -15, 15 } -- jarak geser dari garis rekaman (stud)
+
+function Flash.dodge(root: BasePart, routeDir: Vector3, fwd: Vector3, egoW: number, speed: number): Vector3
+	local pos = root.Position
+	local right = routeDir:Cross(Vector3.yAxis).Unit
+	local range = math.clamp(speed * 1.1, 70, 300)
+	local look = math.clamp(speed * 0.35, 35, 90)
+
+	-- posisi tiap mobil diukur terhadap garis rute
+	local cars = {}
+	for _, tr in ipairs(activeTargets) do
+		if tr.model.Parent then
+			local at = tr.model:GetPivot().Position
+			local ahead = (at - pos):Dot(routeDir)
+			if ahead > -8 and ahead < range then
+				local line = Flash.routeAhead(pos, fwd, math.max(ahead, 1)) or (pos + routeDir * ahead)
+				local police = isPoliceTracked(tr)
+				local drift = tr.vLat * math.clamp(ahead / math.max(speed, 60), 0, 1.2)
+				table.insert(cars, {
+					ahead = ahead,
+					lat = (at - line):Dot(right) + drift,
+					half = (egoW + tr.width) * 0.5 + (police and 4 or 2),
+				})
+			end
+		end
+	end
+
+	local base = Flash.routeAhead(pos, fwd, look) or (pos + routeDir * look)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	local skip: { Instance } = { visualsFolder }
+	if cachedEgoModel then table.insert(skip, cachedEgoModel) end
+	for _, tr in ipairs(activeTargets) do
+		table.insert(skip, tr.model)
+	end
+	params.FilterDescendantsInstances = skip
+
+	local best, bestScore = 0, -math.huge
+	for _, offset in ipairs(Flash.dodgeLanes) do
+		local clear = range
+		for _, car in ipairs(cars) do
+			if math.abs(car.lat - offset) < car.half then
+				clear = math.min(clear, math.max(car.ahead, 0))
+			end
+		end
+		-- utamakan jalur kosong, lalu dekat garis rute, dan jangan sering ganti sisi
+		local score = clear - math.abs(offset) * 0.6 - math.abs(offset - Flash.dodgeOffset) * 0.8
+		if offset ~= 0 then
+			local from = pos + Vector3.new(0, 1.5, 0)
+			local to = Vector3.new(base.X, from.Y, base.Z) + right * (offset + math.sign(offset) * egoW * 0.5)
+			if Workspace:Raycast(from, to - from, params) then
+				score -= 1000 -- ada tembok di sisi itu
+			end
+		end
+		if score > bestScore then
+			best, bestScore = offset, score
+		end
+	end
+
+	Flash.dodgeOffset += math.clamp(best - Flash.dodgeOffset, -1.2, 1.2) -- geser halus tiap frame
+	if math.abs(Flash.dodgeOffset) < 0.5 then
+		return routeDir
+	end
+	local aim = Vector3.new(base.X, pos.Y, base.Z) + right * Flash.dodgeOffset - pos
+	return aim.Unit
+end
+
 function Flash.routeGuide(pos: Vector3, fwd: Vector3, speed: number): (Vector3?, number?, string?)
 	local here = P(pos.X, pos.Z)
 	for _, zone in ipairs(Flash.zones) do
@@ -4066,7 +4136,7 @@ local function executeNoHesiActuation(
 		throttleCmd = 1
 	end
 	if routeDir then
-		moveDir = routeDir -- hanya arah; kecepatan tetap normal
+		moveDir = Flash.dodge(root, routeDir, seatFwd, egoW, egoForwardSpeed)
 		statusText = "RUTE: " .. (routeName :: string)
 	end
 	Flash.lastSpeed = nextSpeed
