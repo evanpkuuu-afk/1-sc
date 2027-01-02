@@ -1,0 +1,5147 @@
+--!strict
+--[[
+	========================================================================
+	TESLA FSD HIGHWAY AI v15.7 — FLASH GODMODE STEERING + 360° RADAR
+	- 20-Beam 360° Surround LiDAR + 3D Halo Ring Mengelilingi Mobil (60 Hz)
+	- Strict Nearest-First Blocker Lock + Auto-Preempt (Anti Lompat Mobil!)
+	- Curve-Compensated Lane Check + Bumper-to-Bumper Distance + Physical Ray
+	- True BoundingBox Center Tracking + Recursive Traffic Folder Discovery
+	- No-Hesi Full Planar Speed Lock (Zero Slowdown Saat Belok!)
+	- Instant 60Hz Virtual NPC Wall + Full 3-Lane Rails + NPC Corridor Lock
+	Tombol Cepat: RightAlt (ON/OFF)
+	========================================================================
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local localPlayer = Players.LocalPlayer
+local playerGui = localPlayer:WaitForChild("PlayerGui")
+
+-- ========================================================================
+-- 1. KONFIGURASI TESLA FSD v15.0 (360° SURROUND + STRICT NEAREST-FIRST)
+-- ========================================================================
+type LidarBeamSpec = {
+	angleDeg: number,
+	maxRange: number,
+	sector: string, -- "FRONT" | "FRONT_L" | "FRONT_R" | "SIDE_L" | "SIDE_R" | "REAR"
+}
+
+local SurroundLidarSpecs: { LidarBeamSpec } = {
+	-- 7 Sinar Depan Rapat (Jarak Jauh 210st)
+	{ angleDeg = 0, maxRange = 210, sector = "FRONT" },
+	{ angleDeg = -8, maxRange = 210, sector = "FRONT" },
+	{ angleDeg = 8, maxRange = 210, sector = "FRONT" },
+	{ angleDeg = -16, maxRange = 200, sector = "FRONT" },
+	{ angleDeg = 16, maxRange = 200, sector = "FRONT" },
+	{ angleDeg = -24, maxRange = 185, sector = "FRONT" },
+	{ angleDeg = 24, maxRange = 185, sector = "FRONT" },
+	-- 4 Sinar Serong Depan (Deteksi Potongan Diagonal)
+	{ angleDeg = -42, maxRange = 95, sector = "FRONT_L" },
+	{ angleDeg = 42, maxRange = 95, sector = "FRONT_R" },
+	{ angleDeg = -64, maxRange = 72, sector = "FRONT_L" },
+	{ angleDeg = 64, maxRange = 72, sector = "FRONT_R" },
+	-- 4 Sinar Samping / Blindspot Kiri-Kanan
+	{ angleDeg = -90, maxRange = 56, sector = "SIDE_L" },
+	{ angleDeg = 90, maxRange = 56, sector = "SIDE_R" },
+	{ angleDeg = -116, maxRange = 58, sector = "SIDE_L" },
+	{ angleDeg = 116, maxRange = 58, sector = "SIDE_R" },
+	-- 5 Sinar Belakang (Deteksi Mobil Player/NPC dari Belakang)
+	{ angleDeg = -140, maxRange = 64, sector = "REAR" },
+	{ angleDeg = 140, maxRange = 64, sector = "REAR" },
+	{ angleDeg = -162, maxRange = 68, sector = "REAR" },
+	{ angleDeg = 162, maxRange = 68, sector = "REAR" },
+	{ angleDeg = 180, maxRange = 72, sector = "REAR" },
+}
+
+local Config = {
+	Enabled = false,
+	Visual3D = true,
+	Mode = "DRIVE", -- "DRIVE" | "SIDE_FARM"
+	DrivingStyle = "NO_HESI", -- "NO_HESI" | "FSD" | "CHILL"
+	TieSide = 0, -- 0 = NETRAL (ikut keadaan), 1 = KANAN, -1 = KIRI
+	TargetSpeed = 298, -- stud/s, kira-kira 300 km/jam
+	UnlimitedSpeed = false, -- Tombol ∞ terpisah; menghapus batas target dari script
+	MaxCarriagewayWidth = 56, -- 48 / 56 / 68
+	ToggleKey = Enum.KeyCode.RightAlt,
+
+	LaneFractions = { 0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.92 },
+	RoadScanDistances = { 16, 38, 64, 94, 128 },
+	LidarMaxRange = 210,
+
+	DefaultCarW = 7.0,
+	DefaultCarL = 16.0,
+	RearWallClearMargin = 2.4,
+	WallPreviewMaxDist = 260,
+	MinSteerSpeed = 8,
+	FullSteerSpeed = 24,
+}
+
+-- State v15.7: anti-telat baca NPC + recovery tabrakan
+local Flash = {
+	rideHeight = 0, -- tinggi normal mobil dari aspal (dipelajari otomatis)
+	cornerGrip = 450, -- makin besar makin ngebut di tikungan
+	noBrake = true, -- padat tetap gas, tidak pernah rem otomatis (NO_HESI)
+	crashRecovery = false, -- gaspol otomatis setelah nabrak: MATI
+	laneTime = 0.22, -- perkiraan detik untuk pindah lajur
+	lastSpeed = 0, recoverUntil = 0, recoverSide = 1, recoverSpeed = 0,
+	stuckTime = 0, brakeFloor = 40,
+}
+
+local StylePresets = {
+	CHILL = {
+		PassMargin = 4.2,
+		PlayerExtraMargin = 2.4,
+		ActionZoneTime = 1.95,
+		ActionZoneMin = 100,
+		ActionZoneMax = 215,
+		LookaheadScale = 0.44,
+		CutLookaheadScale = 0.30,
+		CruiseMaxAngle = 0.24,
+		CutMaxAngle = 0.34,
+		SteerSlewRate = 3.0,
+		AlignResp = 16,
+		MaxYawRate = 2.5,
+		LatVelocityAssist = 0.45,
+		BrakeTTC = 1.65,
+		AccelRate = 65,
+		NoHesiFullGas = false,
+		CommitBonus = 36,
+	},
+	FSD = {
+		PassMargin = 2.8,
+		PlayerExtraMargin = 1.8,
+		ActionZoneTime = 2.2,
+		ActionZoneMin = 88,
+		ActionZoneMax = 450,
+		LookaheadScale = 0.36,
+		CutLookaheadScale = 0.24,
+		CruiseMaxAngle = 0.28,
+		CutMaxAngle = 0.42,
+		SteerSlewRate = 5.5,
+		AlignResp = 28,
+		MaxYawRate = 4.2,
+		LatVelocityAssist = 0.78,
+		BrakeTTC = 1.15,
+		AccelRate = 85,
+		NoHesiFullGas = false,
+		CommitBonus = 48,
+	},
+	NO_HESI = {
+		-- Margin lebih besar dan horizon lebih panjang agar keputusan menyalip dibuat lebih awal.
+		PassMargin = 2.45,
+		PlayerExtraMargin = 2.0,
+		ActionZoneTime = 3.25,
+		ActionZoneMin = 180,
+		ActionZoneMax = 1000,
+		-- Respons cepat untuk NO_HESI: horizon lebih pendek agar target belok segera terbaca.
+		LookaheadScale = 0.17,
+		CutLookaheadScale = 0.11,
+		CruiseMaxAngle = 0.70,
+		CutMaxAngle = 0.95,
+		SteerSlewRate = 90.0,
+		AlignResp = 200,
+		MaxYawRate = 30.0,
+		LatVelocityAssist = 1.0,
+		BrakeTTC = 1.10,
+		AccelRate = 260,
+		NoHesiFullGas = true,
+		CommitBonus = 92,
+	},
+}
+
+local OffroadMaterials: { [Enum.Material]: boolean } = {
+	[Enum.Material.Grass] = true,
+	[Enum.Material.LeafyGrass] = true,
+	[Enum.Material.Sand] = true,
+	[Enum.Material.Mud] = true,
+	[Enum.Material.Water] = true,
+	[Enum.Material.Snow] = true,
+	[Enum.Material.Ground] = true,
+	[Enum.Material.Rock] = true,
+}
+
+local RampBlockKeywords = {
+	"exit", "ramp", "offramp", "onramp", "side", "shoulder", "bahu",
+	"curb", "trotoar", "sidewalk", "pavement", "parking", "parkir", "alley", "gang",
+}
+
+local MarkaKeywords = {
+	"marka", "dash", "stripe", "line", "lane", "garis", "divider", "strip", "roadmark", "marking",
+}
+
+-- ========================================================================
+-- 2. TIPE DATA & STATE KERANGKA JALAN + RADAR 360° + TEMBOK VIRTUAL
+-- ========================================================================
+type RoadSlice = {
+	s: number,
+	left: number,
+	right: number,
+	center: number,
+	halfL: number,
+	halfR: number,
+	groundY: number,
+	worldCenter: Vector3,
+	valid: boolean,
+}
+
+type MarkaSample = {
+	pos: Vector3,
+	dir: Vector3,
+	s: number,
+	d: number,
+	length: number,
+	width: number,
+	isDashed: boolean,
+	weight: number,
+}
+
+type LidarBeam = {
+	angleDeg: number,
+	maxRange: number,
+	sector: string,
+	origin: Vector3,
+	edgeStart: Vector3,
+	dir: Vector3,
+	hitDist: number,
+	surfaceDist: number,
+	hitType: string, -- "CLEAR" | "NPC" | "WALL"
+	hitModel: Model?,
+	endPos: Vector3,
+	endS: number,
+	endD: number,
+}
+
+type NpcCorridorState = {
+	valid: boolean,
+	packCount: number,
+	minD0: number,
+	maxD0: number,
+	centerD0: number,
+	spanWidth: number,
+	flowDir: Vector3,
+	flowValid: boolean,
+}
+
+type ClearanceWallState = {
+	active: boolean,
+	mode: string, -- "OFF" | "PREVIEW" | "ACTIVE" | "CLEARED"
+	model: Model?,
+	zone: string,
+	wallS: number,
+	wallLeft: number,
+	wallRight: number,
+	groundY: number,
+	rearDelta: number,
+	cleared: boolean,
+	clearedFlashUntil: number,
+	labelText: string,
+}
+
+type TrackedVehicle = {
+	model: Model,
+	isPlayer: boolean,
+	isOncoming: boolean,
+	isCenterNPC: boolean,
+	laneZone: string,
+	label: string,
+	centerOffset: Vector3, -- Offset dari Pivot ke pusat BoundingBox asli (anti pivot meleset!)
+	pos: Vector3,
+	vel: Vector3,
+	acc: Vector3,
+	lastUpdate: number,
+	dLong: number,
+	dLat: number,
+	bumperGap: number, -- Jarak fisik bumper depan kita ke bumper belakang NPC!
+	latFromMyLane: number, -- Jarak lateral terkompensasi tikungan dari lajur kita!
+	vLong: number,
+	vLat: number,
+	width: number,
+	length: number,
+	ttc: number,
+	threat: string,
+}
+
+-- Basis Orthonormal Jalan Dunia
+local roadFrameReady = false
+local roadFwd = Vector3.new(0, 0, -1)
+local roadRight = Vector3.new(1, 0, 0)
+local lastRoadRefPos = Vector3.zero
+local lastEgoHeadingErr = 0
+local lostRoadAccum = 0
+
+-- Polinomial Kuadratik Jalan: d(s) = roadA0 + roadA1*s + roadA2*s^2
+local roadA0 = 0
+local roadA1 = 0
+local roadA2 = 0
+local roadCurvature = 0
+local roadPCALinearity = 0
+local trafficFlowCount = 0
+local smoothHalfLeft = 24
+local smoothHalfRight = 24
+local nearGroundY = 0
+
+-- State Map, Marka & Koridor NPC Jalan Utama
+local mainRoadColor: Color3? = nil
+local mainRoadParent: Instance? = nil
+local lockedMainWidth = 48.0
+local hasLockedMainRoad = false
+local rampRejectedText = "MAIN ROAD"
+
+local npcCorridor: NpcCorridorState = {
+	valid = false,
+	packCount = 0,
+	minD0 = -20,
+	maxD0 = 20,
+	centerD0 = 0,
+	spanWidth = 40,
+	flowDir = Vector3.new(0, 0, -1),
+	flowValid = false,
+}
+
+local detectedMarkas: { MarkaSample } = {}
+local detectedDashedCount = 0
+local markaHeadingValid = false
+local markaHeadingDir = Vector3.new(0, 0, -1)
+local markaCenterD: number? = nil
+local detectedLaneWidth = 14.5
+
+-- State 360° Surround Radar / LiDAR
+local lidarBeams: { LidarBeam } = {}
+local lidarFrontMinDist = Config.LidarMaxRange
+local lidarFrontHitModel: Model? = nil
+local lidarLeftSideMin = 99
+local lidarRightSideMin = 99
+local lidarRearMin = 99
+local lidarBestOpenAngle = 0
+local lidarBestOpenDist = Config.LidarMaxRange
+local lidarStatusText = "360° CLEAR"
+
+-- Filter Kalman 1D untuk Arah Jalan
+local kalmanP = 0.08
+local kalmanQ = 0.024
+local smoothedRoadNormal = Vector3.yAxis
+
+local trackedMap: { [Model]: TrackedVehicle } = {}
+local activeTargets: { TrackedVehicle } = {}
+local cachedVehicleModels: { { model: Model, isPlayer: boolean, label: string } } = {}
+local cachedVehicleSeen: { [Model]: boolean } = {}
+local roadSlices: { RoadSlice } = {}
+
+local oncomingSideText = "1 JALUR OK"
+local detectedRoadWidth = 48
+
+-- Cache ukuran akurat mobil sendiri
+local cachedEgoModel: Model? = nil
+local cachedEgoW = Config.DefaultCarW
+local cachedEgoL = Config.DefaultCarL
+
+-- State Keputusan No-Hesi + Komitmen Jalur + Tembok Virtual
+local lockedBlockerModel: Model? = nil
+local lockedPassSide = 0
+local committedTargetFrac = 0.50
+local commitLockUntil = 0.0
+local primaryTargetFrac = 0.50
+local primaryIsCutting = false
+local primaryIsBlocked = false
+local primaryBlockerDist = 0
+
+local wallState: ClearanceWallState = {
+	active = false,
+	mode = "OFF",
+	model = nil,
+	zone = "TENGAH",
+	wallS = 0,
+	wallLeft = -18,
+	wallRight = 18,
+	groundY = 0,
+	rearDelta = -99,
+	cleared = false,
+	clearedFlashUntil = 0,
+	labelText = "MENCARI NPC...",
+}
+
+local nextAdvisorFrac = 0.50
+local nextAdvisorText = "LURUS TERUS"
+local nextAdvisorState = "CLEAR"
+local centerGapText = "-"
+
+local smoothedSteerAngle = 0
+local statusText = "STANDBY"
+local trafficDensity = 0
+local npcCount = 0
+local playerCarCount = 0
+
+-- Aktuator Fisika
+local activeAlign: AlignOrientation? = nil
+local activeAtt: Attachment? = nil
+local attachedRoot: BasePart? = nil
+
+-- ========================================================================
+-- 3. FUNGSI MATEMATIKA ILMIAH (PCA, RIDGE OLS 3x3, KALMAN, QUINTIC)
+-- ========================================================================
+local function det3(
+	a11: number, a12: number, a13: number,
+	a21: number, a22: number, a23: number,
+	a31: number, a32: number, a33: number
+): number
+	return a11 * (a22 * a33 - a23 * a32)
+		- a12 * (a21 * a33 - a23 * a31)
+		+ a13 * (a21 * a32 - a22 * a31)
+end
+
+local function quintic(u: number): number
+	local t = math.clamp(u, 0, 1)
+	return t * t * t * (10 + t * (-15 + 6 * t))
+end
+
+local function angleBetweenXZ(fromUnit: Vector3, toUnit: Vector3): number
+	local crossY = fromUnit:Cross(toUnit).Y
+	local dot = math.clamp(fromUnit:Dot(toUnit), -1, 1)
+	return math.atan2(crossY, dot)
+end
+
+local function rotateVecY(vec: Vector3, rad: number): Vector3
+	local c = math.cos(rad)
+	local s = math.sin(rad)
+	return Vector3.new(vec.X * c + vec.Z * s, 0, -vec.X * s + vec.Z * c)
+end
+
+local function setRoadHeadingUnit(dirXZ: Vector3)
+	local flat = Vector3.new(dirXZ.X, 0, dirXZ.Z)
+	if flat.Magnitude < 1e-4 then
+		return
+	end
+	roadFwd = flat.Unit
+	roadRight = roadFwd:Cross(Vector3.yAxis).Unit
+end
+
+local function resetRoadFrame(egoPos: Vector3, seatFwd: Vector3)
+	setRoadHeadingUnit(seatFwd)
+	lastRoadRefPos = egoPos
+	roadA0 = 0
+	roadA1 = 0
+	roadA2 = 0
+	roadCurvature = 0
+	roadPCALinearity = 0
+	trafficFlowCount = 0
+	kalmanP = 0.14
+	lostRoadAccum = 0
+	table.clear(roadSlices)
+	table.clear(detectedMarkas)
+	markaHeadingValid = false
+	markaCenterD = nil
+	npcCorridor.valid = false
+	npcCorridor.packCount = 0
+	npcCorridor.flowValid = false
+	roadFrameReady = true
+end
+
+local function fitWeightedQuadratic(
+	points: { { s: number, d: number, w: number } }
+): (boolean, number, number, number)
+	local n = #points
+	if n < 2 then
+		return false, 0, 0, 0
+	end
+
+	local scale = 100.0
+	local s0, s1, s2, s3, s4 = 0, 0, 0, 0, 0
+	local b0, b1, b2 = 0, 0, 0
+
+	for _, pt in ipairs(points) do
+		local u = pt.s / scale
+		local w = pt.w
+		local u2 = u * u
+		s0 += w
+		s1 += w * u
+		s2 += w * u2
+		s3 += w * u2 * u
+		s4 += w * u2 * u2
+		b0 += w * pt.d
+		b1 += w * u * pt.d
+		b2 += w * u2 * pt.d
+	end
+
+	if n == 2 then
+		local denom = s0 * s2 - s1 * s1
+		if math.abs(denom) < 1e-6 then
+			return true, b0 / math.max(s0, 1e-4), 0, 0
+		end
+		local c0 = (b0 * s2 - s1 * b1) / denom
+		local c1 = (s0 * b1 - s1 * b0) / denom
+		return true, c0, c1 / scale, 0
+	end
+
+	local lambda1 = 0.025
+	local lambda2 = 0.14
+	local m22 = s2 + lambda1
+	local m33 = s4 + lambda2
+
+	local detA = det3(s0, s1, s2, s1, m22, s3, s2, s3, m33)
+	if math.abs(detA) < 1e-7 then
+		local denom = s0 * m22 - s1 * s1
+		if math.abs(denom) < 1e-6 then
+			return false, 0, 0, 0
+		end
+		local c0 = (b0 * m22 - s1 * b1) / denom
+		local c1 = (s0 * b1 - s1 * b0) / denom
+		return true, c0, c1 / scale, 0
+	end
+
+	local c0 = det3(b0, s1, s2, b1, m22, s3, b2, s3, m33) / detA
+	local c1 = det3(s0, b0, s2, s1, b1, s3, s2, b2, m33) / detA
+	local c2 = det3(s0, s1, b0, s1, m22, b1, s2, s3, b2) / detA
+
+	return true, c0, c1 / scale, c2 / (scale * scale)
+end
+
+local function computeWeightedPCA(
+	worldPts: { { pos: Vector3, w: number } },
+	refDir: Vector3
+): (boolean, Vector3, number)
+	if #worldPts < 2 then
+		return false, refDir, 0
+	end
+
+	local sumW = 0
+	local meanX, meanZ = 0, 0
+	for _, pt in ipairs(worldPts) do
+		sumW += pt.w
+		meanX += pt.w * pt.pos.X
+		meanZ += pt.w * pt.pos.Z
+	end
+	if sumW < 1e-5 then
+		return false, refDir, 0
+	end
+	meanX /= sumW
+	meanZ /= sumW
+
+	local covXX, covZZ, covXZ = 0, 0, 0
+	for _, pt in ipairs(worldPts) do
+		local dx = pt.pos.X - meanX
+		local dz = pt.pos.Z - meanZ
+		covXX += pt.w * dx * dx
+		covZZ += pt.w * dz * dz
+		covXZ += pt.w * dx * dz
+	end
+	covXX /= sumW
+	covZZ /= sumW
+	covXZ /= sumW
+
+	local trace = covXX + covZZ
+	if trace < 1.0 then
+		return false, refDir, 0
+	end
+
+	local halfDiff = (covXX - covZZ) * 0.5
+	local disc = math.sqrt(halfDiff * halfDiff + covXZ * covXZ)
+	local eigMax = trace * 0.5 + disc
+	local eigMin = math.max(0, trace * 0.5 - disc)
+	local linearity = (eigMax - eigMin) / (eigMax + eigMin + 1e-4)
+
+	local theta = 0.5 * math.atan2(2 * covXZ, covXX - covZZ)
+	local majorDir = Vector3.new(math.cos(theta), 0, math.sin(theta))
+	if majorDir:Dot(refDir) < 0 then
+		majorDir = -majorDir
+	end
+	return true, majorDir.Unit, math.clamp(linearity, 0, 1)
+end
+
+-- ========================================================================
+-- 4. PEMBUATAN TESLA FSD v9.0 HUD (360° SURROUND RADAR + NEAREST LOCK)
+-- ========================================================================
+local oldGui = playerGui:FindFirstChild("TeslaFSD_AutopilotUI")
+if oldGui then
+	oldGui:Destroy()
+end
+local oldVisuals = Workspace:FindFirstChild("TeslaFSD_Visuals")
+if oldVisuals then
+	oldVisuals:Destroy()
+end
+
+local function addCorner(inst: Instance, r: number)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = inst
+end
+
+local function addStroke(inst: Instance, col: Color3, thick: number): UIStroke
+	local s = Instance.new("UIStroke")
+	s.Color = col
+	s.Thickness = thick
+	s.Parent = inst
+	return s
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "TeslaFSD_AutopilotUI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.fromOffset(338, 620)
+mainFrame.Position = UDim2.new(1, -358, 0.5, -294)
+mainFrame.BackgroundColor3 = Color3.fromRGB(12, 14, 20)
+mainFrame.BackgroundTransparency = 0.05
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = screenGui
+addCorner(mainFrame, 14)
+addStroke(mainFrame, Color3.fromRGB(45, 58, 82), 1.5)
+
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 38)
+header.BackgroundColor3 = Color3.fromRGB(18, 22, 32)
+header.BorderSizePixel = 0
+header.Parent = mainFrame
+addCorner(header, 14)
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Size = UDim2.new(1, -46, 1, 0)
+titleLbl.Position = UDim2.fromOffset(12, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "TESLA FSD v15.7 // FLASH GODMODE STEERING + NO-HESI"
+titleLbl.TextColor3 = Color3.fromRGB(95, 225, 255)
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextSize = 12
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = header
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(26, 24)
+minBtn.Position = UDim2.new(1, -33, 0.5, -12)
+minBtn.BackgroundColor3 = Color3.fromRGB(32, 38, 52)
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.fromRGB(230, 235, 245)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 16
+minBtn.Parent = header
+addCorner(minBtn, 6)
+
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, -20, 1, -46)
+body.Position = UDim2.fromOffset(10, 42)
+body.BackgroundTransparency = 1
+body.Parent = mainFrame
+
+-- === KANVAS RADAR 360° MENGELILINGI MOBIL ===
+local radarCanvas = Instance.new("Frame")
+radarCanvas.Size = UDim2.new(1, 0, 0, 206)
+radarCanvas.Position = UDim2.fromOffset(0, 0)
+radarCanvas.BackgroundColor3 = Color3.fromRGB(14, 18, 26)
+radarCanvas.ClipsDescendants = true
+radarCanvas.BorderSizePixel = 0
+radarCanvas.Parent = body
+addCorner(radarCanvas, 10)
+addStroke(radarCanvas, Color3.fromRGB(36, 48, 68), 1.2)
+
+local canvasTag = Instance.new("TextLabel")
+canvasTag.Size = UDim2.new(1, -12, 0, 16)
+canvasTag.Position = UDim2.fromOffset(6, 4)
+canvasTag.BackgroundTransparency = 1
+canvasTag.Text = "360° SURROUND RADAR | STRICT NEAREST | NO-HESI"
+canvasTag.TextColor3 = Color3.fromRGB(125, 150, 180)
+canvasTag.Font = Enum.Font.GothamBold
+canvasTag.TextSize = 8
+canvasTag.TextXAlignment = Enum.TextXAlignment.Left
+canvasTag.ZIndex = 10
+canvasTag.Parent = radarCanvas
+
+-- Cincin Jarak 360° di sekitar mobil pada HUD Radar 2D
+local radarRingOuter = Instance.new("Frame")
+radarRingOuter.Size = UDim2.fromOffset(116, 116)
+radarRingOuter.AnchorPoint = Vector2.new(0.5, 0.5)
+radarRingOuter.Position = UDim2.fromScale(0.5, 0.68)
+radarRingOuter.BackgroundTransparency = 1
+radarRingOuter.ZIndex = 2
+radarRingOuter.Parent = radarCanvas
+local ringOuterCorner = Instance.new("UICorner")
+ringOuterCorner.CornerRadius = UDim.new(1, 0)
+ringOuterCorner.Parent = radarRingOuter
+local ringOuterStroke = addStroke(radarRingOuter, Color3.fromRGB(45, 95, 125), 1)
+ringOuterStroke.Transparency = 0.45
+
+local radarRingInner = Instance.new("Frame")
+radarRingInner.Size = UDim2.fromOffset(58, 58)
+radarRingInner.AnchorPoint = Vector2.new(0.5, 0.5)
+radarRingInner.Position = UDim2.fromScale(0.5, 0.68)
+radarRingInner.BackgroundTransparency = 1
+radarRingInner.ZIndex = 2
+radarRingInner.Parent = radarCanvas
+local ringInnerCorner = Instance.new("UICorner")
+ringInnerCorner.CornerRadius = UDim.new(1, 0)
+ringInnerCorner.Parent = radarRingInner
+local ringInnerStroke = addStroke(radarRingInner, Color3.fromRGB(60, 180, 215), 1)
+ringInnerStroke.Transparency = 0.35
+
+local egoIcon = Instance.new("Frame")
+egoIcon.Size = UDim2.fromOffset(13, 24)
+egoIcon.AnchorPoint = Vector2.new(0.5, 0.5)
+egoIcon.Position = UDim2.new(0.5, 0, 0.68, 0)
+egoIcon.BackgroundColor3 = Color3.fromRGB(240, 248, 255)
+egoIcon.BorderSizePixel = 0
+egoIcon.ZIndex = 7
+egoIcon.Parent = radarCanvas
+addCorner(egoIcon, 4)
+addStroke(egoIcon, Color3.fromRGB(0, 195, 255), 1.5)
+
+local egoNose = Instance.new("Frame")
+egoNose.Size = UDim2.fromOffset(7, 4)
+egoNose.AnchorPoint = Vector2.new(0.5, 0)
+egoNose.Position = UDim2.new(0.5, 0, 0, 2)
+egoNose.BackgroundColor3 = Color3.fromRGB(0, 195, 255)
+egoNose.BorderSizePixel = 0
+egoNose.ZIndex = 8
+egoNose.Parent = egoIcon
+
+-- 20 Garis Sinar & Titik Pantulan Radar 360° di HUD 2D
+local radarLidarRays: { Frame } = {}
+local radarLidarDots: { Frame } = {}
+for i = 1, #SurroundLidarSpecs do
+	local rayF = Instance.new("Frame")
+	rayF.Size = UDim2.fromOffset(20, 1)
+	rayF.AnchorPoint = Vector2.new(0.5, 0.5)
+	rayF.BackgroundColor3 = Color3.fromRGB(70, 245, 165)
+	rayF.BackgroundTransparency = 0.58
+	rayF.BorderSizePixel = 0
+	rayF.Visible = false
+	rayF.ZIndex = 3
+	rayF.Parent = radarCanvas
+	radarLidarRays[i] = rayF
+
+	local ld = Instance.new("Frame")
+	ld.Size = UDim2.fromOffset(4, 4)
+	ld.AnchorPoint = Vector2.new(0.5, 0.5)
+	ld.BackgroundColor3 = Color3.fromRGB(70, 245, 165)
+	ld.BorderSizePixel = 0
+	ld.Visible = false
+	ld.ZIndex = 4
+	ld.Parent = radarCanvas
+	addCorner(ld, 2)
+	radarLidarDots[i] = ld
+end
+
+local radarWallBar = Instance.new("Frame")
+radarWallBar.Name = "NPCWallBar"
+radarWallBar.Size = UDim2.fromOffset(60, 4)
+radarWallBar.AnchorPoint = Vector2.new(0, 0.5)
+radarWallBar.BackgroundColor3 = Color3.fromRGB(255, 70, 75)
+radarWallBar.BorderSizePixel = 0
+radarWallBar.Visible = false
+radarWallBar.ZIndex = 6
+radarWallBar.Parent = radarCanvas
+addCorner(radarWallBar, 2)
+
+local leftEdgeDots: { Frame } = {}
+local rightEdgeDots: { Frame } = {}
+for i = 1, 9 do
+	local dL = Instance.new("Frame")
+	dL.Size = UDim2.fromOffset(4, 14)
+	dL.AnchorPoint = Vector2.new(0.5, 0.5)
+	dL.BackgroundColor3 = Color3.fromRGB(255, 185, 60)
+	dL.BorderSizePixel = 0
+	dL.Visible = false
+	dL.ZIndex = 2
+	dL.Parent = radarCanvas
+	leftEdgeDots[i] = dL
+
+	local dR = Instance.new("Frame")
+	dR.Size = UDim2.fromOffset(4, 14)
+	dR.AnchorPoint = Vector2.new(0.5, 0.5)
+	dR.BackgroundColor3 = Color3.fromRGB(255, 185, 60)
+	dR.BorderSizePixel = 0
+	dR.Visible = false
+	dR.ZIndex = 2
+	dR.Parent = radarCanvas
+	rightEdgeDots[i] = dR
+end
+
+local radarMarkaDots: { Frame } = {}
+for i = 1, 18 do
+	local md = Instance.new("Frame")
+	md.Size = UDim2.fromOffset(2, 9)
+	md.AnchorPoint = Vector2.new(0.5, 0.5)
+	md.BackgroundColor3 = Color3.fromRGB(205, 220, 240)
+	md.BackgroundTransparency = 0.25
+	md.BorderSizePixel = 0
+	md.Visible = false
+	md.ZIndex = 2
+	md.Parent = radarCanvas
+	radarMarkaDots[i] = md
+end
+
+local pathDots: { Frame } = {}
+for i = 1, 10 do
+	local pDot = Instance.new("Frame")
+	pDot.Size = UDim2.fromOffset(7, 7)
+	pDot.AnchorPoint = Vector2.new(0.5, 0.5)
+	pDot.BackgroundColor3 = Color3.fromRGB(0, 210, 255)
+	pDot.BorderSizePixel = 0
+	pDot.Visible = false
+	pDot.ZIndex = 5
+	pDot.Parent = radarCanvas
+	addCorner(pDot, 4)
+	pathDots[i] = pDot
+end
+
+type RadarBlip = { frame: Frame, tag: TextLabel }
+local radarBlips: { RadarBlip } = {}
+for i = 1, 24 do
+	local bf = Instance.new("Frame")
+	bf.Size = UDim2.fromOffset(12, 20)
+	bf.AnchorPoint = Vector2.new(0.5, 0.5)
+	bf.BackgroundColor3 = Color3.fromRGB(220, 160, 50)
+	bf.BorderSizePixel = 0
+	bf.Visible = false
+	bf.ZIndex = 6
+	bf.Parent = radarCanvas
+	addCorner(bf, 3)
+
+	local bTag = Instance.new("TextLabel")
+	bTag.Size = UDim2.fromOffset(66, 11)
+	bTag.AnchorPoint = Vector2.new(0.5, 1)
+	bTag.Position = UDim2.new(0.5, 0, 0, -1)
+	bTag.BackgroundTransparency = 1
+	bTag.Text = ""
+	bTag.TextColor3 = Color3.fromRGB(235, 244, 255)
+	bTag.Font = Enum.Font.GothamBold
+	bTag.TextSize = 8
+	bTag.Parent = bf
+
+	radarBlips[i] = { frame = bf, tag = bTag }
+end
+
+-- === TOMBOL KONTROL ===
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.new(1, 0, 0, 34)
+toggleBtn.Position = UDim2.fromOffset(0, 214)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(185, 42, 54)
+toggleBtn.Text = "AUTOPILOT: OFF  [RightAlt]"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 13
+toggleBtn.Parent = body
+addCorner(toggleBtn, 8)
+
+local styleBtn = Instance.new("TextButton")
+styleBtn.Size = UDim2.new(0.32, 0, 0, 26)
+styleBtn.Position = UDim2.fromOffset(0, 254)
+styleBtn.BackgroundColor3 = Color3.fromRGB(82, 34, 26)
+styleBtn.Text = "NO_HESI"
+styleBtn.TextColor3 = Color3.fromRGB(255, 175, 95)
+styleBtn.Font = Enum.Font.GothamBold
+styleBtn.TextSize = 10
+styleBtn.Parent = body
+addCorner(styleBtn, 6)
+
+local tieBtn = Instance.new("TextButton")
+tieBtn.Size = UDim2.new(0.33, 0, 0, 26)
+tieBtn.Position = UDim2.new(0.34, 0, 0, 254)
+tieBtn.BackgroundColor3 = Color3.fromRGB(26, 56, 76)
+tieBtn.Text = "Imbang: NETRAL"
+tieBtn.TextColor3 = Color3.fromRGB(125, 225, 255)
+tieBtn.Font = Enum.Font.GothamBold
+tieBtn.TextSize = 10
+tieBtn.Parent = body
+addCorner(tieBtn, 6)
+
+local widthBtn = Instance.new("TextButton")
+widthBtn.Size = UDim2.new(0.31, 0, 0, 26)
+widthBtn.Position = UDim2.new(0.69, 0, 0, 254)
+widthBtn.BackgroundColor3 = Color3.fromRGB(32, 46, 68)
+widthBtn.Text = "Lebar: 56st"
+widthBtn.TextColor3 = Color3.fromRGB(165, 215, 255)
+widthBtn.Font = Enum.Font.GothamBold
+widthBtn.TextSize = 10
+widthBtn.Parent = body
+addCorner(widthBtn, 6)
+
+local modeBtn = Instance.new("TextButton")
+modeBtn.Size = UDim2.new(1, 0, 0, 26)
+modeBtn.Position = UDim2.fromOffset(0, 286)
+modeBtn.BackgroundColor3 = Color3.fromRGB(28, 68, 88)
+modeBtn.Text = "MODE: DRIVE / OVERTAKE"
+modeBtn.TextColor3 = Color3.fromRGB(145, 230, 255)
+modeBtn.Font = Enum.Font.GothamBold
+modeBtn.TextSize = 10
+modeBtn.Parent = body
+addCorner(modeBtn, 6)
+
+local speedBar = Instance.new("Frame")
+speedBar.Size = UDim2.new(1, 0, 0, 28)
+speedBar.Position = UDim2.fromOffset(0, 318)
+speedBar.BackgroundColor3 = Color3.fromRGB(20, 25, 36)
+speedBar.Parent = body
+addCorner(speedBar, 6)
+
+local speedLbl = Instance.new("TextLabel")
+speedLbl.Size = UDim2.new(1, -178, 1, 0)
+speedLbl.Position = UDim2.fromOffset(10, 0)
+speedLbl.BackgroundTransparency = 1
+speedLbl.Text = "Target: 195 st/s"
+speedLbl.TextColor3 = Color3.fromRGB(220, 230, 245)
+speedLbl.Font = Enum.Font.GothamSemibold
+speedLbl.TextSize = 11
+speedLbl.TextXAlignment = Enum.TextXAlignment.Left
+speedLbl.Parent = speedBar
+
+local minusBtn = Instance.new("TextButton")
+minusBtn.Size = UDim2.fromOffset(24, 20)
+minusBtn.Position = UDim2.new(1, -164, 0.5, -10)
+minusBtn.BackgroundColor3 = Color3.fromRGB(40, 48, 66)
+minusBtn.Text = "-"
+minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+minusBtn.Font = Enum.Font.GothamBold
+minusBtn.TextSize = 14
+minusBtn.Parent = speedBar
+addCorner(minusBtn, 5)
+
+local plusBtn = Instance.new("TextButton")
+plusBtn.Size = UDim2.fromOffset(24, 20)
+plusBtn.Position = UDim2.new(1, -136, 0.5, -10)
+plusBtn.BackgroundColor3 = Color3.fromRGB(40, 48, 66)
+plusBtn.Text = "+"
+plusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+plusBtn.Font = Enum.Font.GothamBold
+plusBtn.TextSize = 14
+plusBtn.Parent = speedBar
+addCorner(plusBtn, 5)
+
+local infinityBtn = Instance.new("TextButton")
+infinityBtn.Size = UDim2.fromOffset(48, 20)
+infinityBtn.Position = UDim2.new(1, -86, 0.5, -10)
+infinityBtn.BackgroundColor3 = Color3.fromRGB(40, 48, 66)
+infinityBtn.Text = "∞ OFF"
+infinityBtn.TextColor3 = Color3.fromRGB(220, 230, 245)
+infinityBtn.Font = Enum.Font.GothamBold
+infinityBtn.TextSize = 9
+infinityBtn.Parent = speedBar
+addCorner(infinityBtn, 5)
+
+local visBtn = Instance.new("TextButton")
+visBtn.Size = UDim2.fromOffset(34, 20)
+visBtn.Position = UDim2.new(1, -38, 0.5, -10)
+visBtn.BackgroundColor3 = Color3.fromRGB(24, 58, 78)
+visBtn.Text = "3D: ON"
+visBtn.TextColor3 = Color3.fromRGB(125, 225, 255)
+visBtn.Font = Enum.Font.GothamBold
+visBtn.TextSize = 9
+visBtn.Parent = speedBar
+addCorner(visBtn, 5)
+
+-- === PANEL TELEMETRI ===
+local teleBox = Instance.new("Frame")
+teleBox.Size = UDim2.new(1, 0, 0, 212)
+teleBox.Position = UDim2.fromOffset(0, 352)
+teleBox.BackgroundColor3 = Color3.fromRGB(18, 22, 31)
+teleBox.Parent = body
+addCorner(teleBox, 8)
+addStroke(teleBox, Color3.fromRGB(34, 44, 62), 1)
+
+local function makeStat(y: number, name: string): TextLabel
+	local l = Instance.new("TextLabel")
+	l.Size = UDim2.new(0.40, 0, 0, 19)
+	l.Position = UDim2.fromOffset(10, y)
+	l.BackgroundTransparency = 1
+	l.Text = name
+	l.TextColor3 = Color3.fromRGB(140, 155, 180)
+	l.Font = Enum.Font.Gotham
+	l.TextSize = 10.5
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.Parent = teleBox
+
+	local v = Instance.new("TextLabel")
+	v.Size = UDim2.new(0.60, -10, 0, 19)
+	v.Position = UDim2.new(0.40, 0, 0, y)
+	v.BackgroundTransparency = 1
+	v.Text = "-"
+	v.TextColor3 = Color3.fromRGB(240, 246, 255)
+	v.Font = Enum.Font.GothamBold
+	v.TextSize = 10.5
+	v.TextXAlignment = Enum.TextXAlignment.Right
+	v.Parent = teleBox
+	return v
+end
+
+local stAction = makeStat(6, "Mobil Utama:")
+local stLidar = makeStat(26, "Radar 360°:")
+local stWall = makeStat(46, "Tembok NPC:")
+local stNext = makeStat(66, "Tracker Next:")
+local stCorridor = makeStat(86, "Jalan Utama:")
+local stGap = makeStat(106, "Celah (Kiri|Kanan):")
+local stCurve = makeStat(126, "Kurva / Radius:")
+local stAngle = makeStat(146, "Sudut Mbl/Jln:")
+local stSpeed = makeStat(166, "Kecepatan (Full):")
+local stRoadLock = makeStat(186, "3 Lajur / Traffic:")
+
+-- Drag UI
+do
+	local dragging = false
+	local dragStart: Vector3
+	local startPos: UDim2
+	header.InputBegan:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = inp.Position
+			startPos = mainFrame.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(inp)
+		if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+			local d = inp.Position - dragStart
+			mainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+-- ========================================================================
+-- 5. POOL 3D VISUALS (RADAR 360° + HALO RING + TEMBOK 60HZ + TRACKER)
+-- ========================================================================
+local visualsFolder = Instance.new("Folder")
+visualsFolder.Name = "TeslaFSD_Visuals"
+visualsFolder.Parent = Workspace
+
+type WorldTrackerItem = {
+	highlight: Highlight,
+	billboard: BillboardGui,
+	text: TextLabel,
+}
+local worldTrackers: { WorldTrackerItem } = {}
+for i = 1, 14 do
+	local hl = Instance.new("Highlight")
+	hl.FillTransparency = 0.78
+	hl.OutlineTransparency = 0.16
+	hl.DepthMode = Enum.HighlightDepthMode.Occluded
+	hl.Enabled = false
+	hl.Parent = visualsFolder
+
+	local bb = Instance.new("BillboardGui")
+	bb.Size = UDim2.fromOffset(158, 34)
+	bb.StudsOffset = Vector3.new(0, 6.5, 0)
+	bb.AlwaysOnTop = true
+	bb.MaxDistance = 280
+	bb.Enabled = false
+	bb.Parent = visualsFolder
+
+	local bg = Instance.new("Frame")
+	bg.Size = UDim2.fromScale(1, 1)
+	bg.BackgroundColor3 = Color3.fromRGB(10, 14, 22)
+	bg.BackgroundTransparency = 0.25
+	bg.BorderSizePixel = 0
+	bg.Parent = bb
+	addCorner(bg, 6)
+
+	local txt = Instance.new("TextLabel")
+	txt.Size = UDim2.new(1, -6, 1, -4)
+	txt.Position = UDim2.fromOffset(3, 2)
+	txt.BackgroundTransparency = 1
+	txt.TextColor3 = Color3.fromRGB(255, 255, 255)
+	txt.Font = Enum.Font.GothamBold
+	txt.TextSize = 10
+	txt.TextWrapped = true
+	txt.Parent = bg
+
+	worldTrackers[i] = { highlight = hl, billboard = bb, text = txt }
+end
+
+-- Radar visual milik NPC: tiga garis keluar dari bumper belakang tiap kendaraan.
+-- Garis ini mengikuti NPC, bukan dipancarkan dari mobil player.
+local npcRearRadarLines: { { a: Part, b: Part, c: Part } } = {}
+for i = 1, 14 do
+    local function makeNpcRay(name: string): Part
+        local ray = Instance.new("Part")
+        ray.Name = name
+        ray.Anchored = true
+        ray.CanCollide = false
+        ray.CanTouch = false
+        ray.CanQuery = false
+        ray.Material = Enum.Material.Neon
+        ray.Color = Color3.fromRGB(255, 190, 55)
+        ray.Transparency = 0.20
+        ray.Size = Vector3.new(0.12, 0.12, 1)
+        ray.Parent = visualsFolder
+        return ray
+    end
+    npcRearRadarLines[i] = {
+        a = makeNpcRay("NPC_REAR_RADAR_CENTER_" .. i),
+        b = makeNpcRay("NPC_REAR_RADAR_LEFT_" .. i),
+        c = makeNpcRay("NPC_REAR_RADAR_RIGHT_" .. i),
+    }
+end
+
+local function setNpcRadarLine(part: Part, fromPos: Vector3, toPos: Vector3, color: Color3)
+    local delta = toPos - fromPos
+    local len = delta.Magnitude
+    if len < 0.1 then
+        part.Transparency = 1
+        return
+    end
+    part.Size = Vector3.new(0.12, 0.12, len)
+    part.CFrame = CFrame.lookAt((fromPos + toPos) * 0.5, toPos)
+    part.Color = color
+    part.Transparency = 0.18
+end
+
+local function makeVisualPart(name: string, col: Color3, mat: Enum.Material): Part
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.CastShadow = false
+	p.Material = mat
+	p.Color = col
+	p.Transparency = 1
+	p.Size = Vector3.new(0.55, 0.16, 6)
+	p.Parent = visualsFolder
+	return p
+end
+
+-- 20 Sinar Laser LiDAR 360° Mengelilingi Mobil
+local lidarLines3D: { Part } = {}
+for i = 1, #SurroundLidarSpecs do
+	lidarLines3D[i] = makeVisualPart("FSD_LiDAR360_" .. i, Color3.fromRGB(70, 245, 170), Enum.Material.Neon)
+end
+
+-- 16 Segmen Cincin Radar 360° Mengelilingi Bodi Mobil di Jalan
+local RING_SEGMENTS = 16
+local ringSegments3D: { Part } = {}
+for i = 1, RING_SEGMENTS do
+	ringSegments3D[i] = makeVisualPart("FSD_Ring360_" .. i, Color3.fromRGB(50, 225, 255), Enum.Material.Neon)
+end
+
+local pathSegments3D: { Part } = {}
+for i = 1, 8 do
+	pathSegments3D[i] = makeVisualPart("FSD_PathSeg_" .. i, Color3.fromRGB(0, 210, 255), Enum.Material.Neon)
+end
+
+local leftRail3D: { Part } = {}
+local rightRail3D: { Part } = {}
+for i = 1, 6 do
+	leftRail3D[i] = makeVisualPart("FSD_LeftRail_" .. i, Color3.fromRGB(255, 185, 50), Enum.Material.Neon)
+	rightRail3D[i] = makeVisualPart("FSD_RightRail_" .. i, Color3.fromRGB(255, 185, 50), Enum.Material.Neon)
+end
+
+local markaDots3D: { Part } = {}
+for i = 1, 14 do
+	markaDots3D[i] = makeVisualPart("FSD_MarkaDot_" .. i, Color3.fromRGB(235, 245, 255), Enum.Material.Neon)
+end
+
+-- TEMBOK VIRTUAL PENGUKUR SALIP NPC (UPDATE 60 HZ)
+local npcWall3D = makeVisualPart("FSD_NPC_ClearanceWall", Color3.fromRGB(255, 65, 75), Enum.Material.Neon)
+local npcWallBB = Instance.new("BillboardGui")
+npcWallBB.Size = UDim2.fromOffset(220, 26)
+npcWallBB.StudsOffset = Vector3.new(0, 3.6, 0)
+npcWallBB.AlwaysOnTop = true
+npcWallBB.MaxDistance = 300
+npcWallBB.Enabled = false
+npcWallBB.Adornee = npcWall3D
+npcWallBB.Parent = visualsFolder
+
+local npcWallBg = Instance.new("Frame")
+npcWallBg.Size = UDim2.fromScale(1, 1)
+npcWallBg.BackgroundColor3 = Color3.fromRGB(12, 16, 24)
+npcWallBg.BackgroundTransparency = 0.20
+npcWallBg.BorderSizePixel = 0
+npcWallBg.Parent = npcWallBB
+addCorner(npcWallBg, 6)
+
+local npcWallLbl = Instance.new("TextLabel")
+npcWallLbl.Size = UDim2.new(1, -8, 1, 0)
+npcWallLbl.Position = UDim2.fromOffset(4, 0)
+npcWallLbl.BackgroundTransparency = 1
+npcWallLbl.Text = ""
+npcWallLbl.TextColor3 = Color3.fromRGB(255, 110, 110)
+npcWallLbl.Font = Enum.Font.GothamBold
+npcWallLbl.TextSize = 10
+npcWallLbl.Parent = npcWallBg
+
+local function hideAll3DVisuals()
+	for _, wt in ipairs(worldTrackers) do
+		wt.highlight.Enabled = false
+		wt.highlight.Adornee = nil
+		wt.billboard.Enabled = false
+		wt.billboard.Adornee = nil
+	end
+	for _, beam in ipairs(lidarLines3D) do
+		beam.Transparency = 1
+	end
+	for _, seg in ipairs(ringSegments3D) do
+		seg.Transparency = 1
+	end
+	for _, seg in ipairs(pathSegments3D) do
+		seg.Transparency = 1
+	end
+	for i = 1, #leftRail3D do
+		leftRail3D[i].Transparency = 1
+		rightRail3D[i].Transparency = 1
+	end
+	for _, md in ipairs(markaDots3D) do
+		md.Transparency = 1
+	end
+	npcWall3D.Transparency = 1
+	npcWallBB.Enabled = false
+end
+
+-- ========================================================================
+-- 6. AKTUATOR KENDARAAN
+-- ========================================================================
+local function cleanupActuator()
+	if activeAlign then
+		activeAlign:Destroy()
+		activeAlign = nil
+	end
+	if activeAtt then
+		activeAtt:Destroy()
+		activeAtt = nil
+	end
+	attachedRoot = nil
+	smoothedSteerAngle = 0
+	Flash.lastSpeed = 0
+	Flash.recoverUntil = 0
+end
+
+local function ensureActuator(root: BasePart, resp: number): AlignOrientation
+	if attachedRoot ~= root or not activeAlign or not activeAlign.Parent then
+		cleanupActuator()
+		local att = Instance.new("Attachment")
+		att.Name = "TeslaFSD_Att"
+		att.Parent = root
+
+		local align = Instance.new("AlignOrientation")
+		align.Name = "TeslaFSD_Steer"
+		align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		align.Attachment0 = att
+		align.RigidityEnabled = false
+		align.Responsiveness = resp
+		align.MaxTorque = math.max(1.5e7, root.AssemblyMass * 32000)
+		align.MaxAngularVelocity = 3.8
+		align.CFrame = root.CFrame.Rotation
+		align.Parent = root
+
+		activeAtt = att
+		activeAlign = align
+		attachedRoot = root
+	end
+	local alignInst = activeAlign :: AlignOrientation
+	alignInst.Responsiveness = resp
+	return alignInst
+end
+
+-- ========================================================================
+-- 7. SAMPLING KURVA JALAN & TOMBOL UI
+-- ========================================================================
+function Flash.curve(x: number): (number, number)
+	local c = math.clamp(x, 0, 150)
+	local slope = roadA1 + 2 * roadA2 * c
+	return roadA1 * c + roadA2 * c * c + slope * math.max(0, x - c), slope
+end
+
+local function sampleCarriagewayAt(s: number): (number, number, number)
+	local sClamped = math.max(0, s)
+	local center = roadA0 + (Flash.curve(sClamped))
+
+	local gY = nearGroundY
+	if #roadSlices > 0 then
+		if sClamped <= roadSlices[1].s then
+			local a = math.clamp(sClamped / math.max(1, roadSlices[1].s), 0, 1)
+			gY = nearGroundY + (roadSlices[1].groundY - nearGroundY) * a
+		else
+			local found = false
+			for i = 1, #roadSlices - 1 do
+				local aS = roadSlices[i]
+				local bS = roadSlices[i + 1]
+				if sClamped >= aS.s and sClamped <= bS.s then
+					local alpha = (sClamped - aS.s) / math.max(1, bS.s - aS.s)
+					gY = aS.groundY + (bS.groundY - aS.groundY) * alpha
+					found = true
+					break
+				end
+			end
+			if not found then
+				gY = roadSlices[#roadSlices].groundY
+			end
+		end
+	end
+
+	return center - smoothHalfLeft, center + smoothHalfRight, gY
+end
+
+local function sampleLaneX(frac: number, s: number, egoW: number): (number, number)
+	local lEdge, rEdge, gY = sampleCarriagewayAt(s)
+	local wallPad = (egoW * 0.5) + 0.85
+	local safeL = lEdge + wallPad
+	local safeR = rEdge - wallPad
+	if safeR <= safeL then
+		return (lEdge + rEdge) * 0.5, gY
+	end
+	return safeL + math.clamp(frac, 0, 1) * (safeR - safeL), gY
+end
+
+local function worldXToFrac(x: number, s: number, egoW: number): number
+	local lEdge, rEdge = sampleCarriagewayAt(s)
+	local wallPad = (egoW * 0.5) + 0.85
+	local safeL = lEdge + wallPad
+	local safeR = rEdge - wallPad
+	if safeR <= safeL then
+		return 0.50
+	end
+	return math.clamp((x - safeL) / (safeR - safeL), 0, 1)
+end
+
+local function getCurrentEgoFrac(): number
+	return worldXToFrac(0, 0, cachedEgoW)
+end
+
+local function getManualSteerInput(): number
+	if UserInputService:GetFocusedTextBox() then
+		return 0
+	end
+	local left = UserInputService:IsKeyDown(Enum.KeyCode.A) or UserInputService:IsKeyDown(Enum.KeyCode.Left)
+	local right = UserInputService:IsKeyDown(Enum.KeyCode.D) or UserInputService:IsKeyDown(Enum.KeyCode.Right)
+	if left and not right then
+		return -1
+	elseif right and not left then
+		return 1
+	end
+	return 0
+end
+
+local function resetLocks()
+	local curF = getCurrentEgoFrac()
+	lockedBlockerModel = nil
+	lockedPassSide = 0
+	committedTargetFrac = curF
+	commitLockUntil = 0
+	primaryTargetFrac = curF
+	nextAdvisorFrac = curF
+	primaryIsCutting = false
+	smoothedSteerAngle = 0
+	wallState.active = false
+	wallState.mode = "OFF"
+	wallState.model = nil
+	wallState.cleared = false
+end
+
+local function getConfiguredTargetSpeed(): number
+	return Config.UnlimitedSpeed and math.huge or Config.TargetSpeed
+end
+
+local function refreshButtons()
+	if Config.Enabled then
+		toggleBtn.BackgroundColor3 = Color3.fromRGB(22, 160, 95)
+		toggleBtn.Text = "TESLA FSD: ACTIVE  [RightAlt]"
+	else
+		toggleBtn.BackgroundColor3 = Color3.fromRGB(185, 42, 54)
+		toggleBtn.Text = "AUTOPILOT: OFF  [RightAlt]"
+		cleanupActuator()
+	end
+	styleBtn.Text = Config.DrivingStyle
+	modeBtn.Text = (Config.Mode == "SIDE_FARM") and "MODE 2: SIDE-BY-SIDE FARM [ON]" or "MODE 1: DRIVE / OVERTAKE"
+	modeBtn.BackgroundColor3 = (Config.Mode == "SIDE_FARM") and Color3.fromRGB(32, 105, 72) or Color3.fromRGB(28, 68, 88)
+	modeBtn.TextColor3 = (Config.Mode == "SIDE_FARM") and Color3.fromRGB(155, 255, 190) or Color3.fromRGB(145, 230, 255)
+	if Config.DrivingStyle == "NO_HESI" then
+		styleBtn.BackgroundColor3 = Color3.fromRGB(88, 32, 24)
+		styleBtn.TextColor3 = Color3.fromRGB(255, 175, 95)
+	elseif Config.DrivingStyle == "FSD" then
+		styleBtn.BackgroundColor3 = Color3.fromRGB(28, 56, 86)
+		styleBtn.TextColor3 = Color3.fromRGB(130, 225, 255)
+	else
+		styleBtn.BackgroundColor3 = Color3.fromRGB(24, 68, 52)
+		styleBtn.TextColor3 = Color3.fromRGB(125, 245, 180)
+	end
+	tieBtn.Text = (Config.TieSide == 1) and "Imbang: KANAN" or ((Config.TieSide == -1) and "Imbang: KIRI" or "Imbang: NETRAL")
+	widthBtn.Text = string.format("Lebar: %dst", Config.MaxCarriagewayWidth)
+	visBtn.Text = Config.Visual3D and "3D: ON" or "3D: OFF"
+	visBtn.BackgroundColor3 = Config.Visual3D and Color3.fromRGB(24, 58, 78) or Color3.fromRGB(38, 42, 54)
+	speedLbl.Text = Config.UnlimitedSpeed and "Target: ∞ st/s" or string.format("Target: %d st/s", Config.TargetSpeed)
+	infinityBtn.Text = Config.UnlimitedSpeed and "∞ ON" or "∞ OFF"
+	infinityBtn.BackgroundColor3 = Config.UnlimitedSpeed and Color3.fromRGB(28, 125, 82) or Color3.fromRGB(40, 48, 66)
+	infinityBtn.TextColor3 = Config.UnlimitedSpeed and Color3.fromRGB(170, 255, 205) or Color3.fromRGB(220, 230, 245)
+	if not Config.Visual3D then
+		hideAll3DVisuals()
+	end
+end
+
+local isMin = false
+minBtn.MouseButton1Click:Connect(function()
+	isMin = not isMin
+	body.Visible = not isMin
+	mainFrame.Size = isMin and UDim2.fromOffset(338, 38) or UDim2.fromOffset(338, 588)
+	minBtn.Text = isMin and "+" or "-"
+end)
+
+toggleBtn.MouseButton1Click:Connect(function()
+	Config.Enabled = not Config.Enabled
+	resetLocks()
+	refreshButtons()
+end)
+
+modeBtn.MouseButton1Click:Connect(function()
+	Config.Mode = (Config.Mode == "DRIVE") and "SIDE_FARM" or "DRIVE"
+	sideFarmTargetModel = nil
+	sideFarmSide = 0
+	speedTargetOverride = nil
+	resetLocks()
+	refreshButtons()
+end)
+
+styleBtn.MouseButton1Click:Connect(function()
+	if Config.DrivingStyle == "NO_HESI" then
+		Config.DrivingStyle = "FSD"
+	elseif Config.DrivingStyle == "FSD" then
+		Config.DrivingStyle = "CHILL"
+	else
+		Config.DrivingStyle = "NO_HESI"
+	end
+	refreshButtons()
+end)
+
+tieBtn.MouseButton1Click:Connect(function()
+	Config.TieSide = (Config.TieSide == 0) and 1 or ((Config.TieSide == 1) and -1 or 0)
+	lockedBlockerModel = nil
+	lockedPassSide = 0
+	commitLockUntil = 0
+	refreshButtons()
+end)
+
+widthBtn.MouseButton1Click:Connect(function()
+	if Config.MaxCarriagewayWidth == 56 then
+		Config.MaxCarriagewayWidth = 68
+	elseif Config.MaxCarriagewayWidth == 68 then
+		Config.MaxCarriagewayWidth = 48
+	else
+		Config.MaxCarriagewayWidth = 56
+	end
+	lockedMainWidth = math.min(lockedMainWidth, Config.MaxCarriagewayWidth)
+	refreshButtons()
+end)
+
+visBtn.MouseButton1Click:Connect(function()
+	Config.Visual3D = not Config.Visual3D
+	refreshButtons()
+end)
+
+minusBtn.MouseButton1Click:Connect(function()
+	Config.TargetSpeed = math.max(50, Config.TargetSpeed - 10)
+	refreshButtons()
+end)
+
+plusBtn.MouseButton1Click:Connect(function()
+	-- Nilai numerik terus bertambah melewati 280; tidak otomatis berubah menjadi infinity.
+	Config.TargetSpeed = math.min(5000, Config.TargetSpeed + 10)
+	refreshButtons()
+end)
+
+infinityBtn.MouseButton1Click:Connect(function()
+	Config.UnlimitedSpeed = not Config.UnlimitedSpeed
+	refreshButtons()
+end)
+
+UserInputService.InputBegan:Connect(function(inp, gp)
+	if not gp and inp.KeyCode == Config.ToggleKey then
+		Config.Enabled = not Config.Enabled
+		resetLocks()
+		refreshButtons()
+	end
+end)
+
+-- ========================================================================
+-- 8. UTILITAS KENDARAAN & PUSAT BOUNDINGBOX ASLI (ANTI PIVOT MELESET)
+-- ========================================================================
+local function getEgoVehicle(): (VehicleSeat?, Model?, BasePart?)
+	local char = localPlayer.Character
+	if not char then
+		return nil, nil, nil
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not hum or not hum.SeatPart or not hum.SeatPart:IsA("VehicleSeat") then
+		return nil, nil, nil
+	end
+	local seat = hum.SeatPart :: VehicleSeat
+	local current: Instance? = seat
+	local carModel: Model? = nil
+	while current and current ~= Workspace do
+		if current:IsA("Model") then
+			carModel = current
+		end
+		current = current.Parent
+	end
+	local root = seat.AssemblyRootPart or seat
+	return seat, carModel, root
+end
+
+local function getAccurateCarGeometry(model: Model?): (number, number, Vector3)
+	if not model then
+		return Config.DefaultCarW, Config.DefaultCarL, Vector3.zero
+	end
+	local ok, bbCF, bbSize = pcall(function()
+		return model:GetBoundingBox()
+	end)
+	if ok and bbCF and bbSize then
+		local w = math.clamp(math.min(bbSize.X, bbSize.Z), 5.2, 8.8)
+		local l = math.clamp(math.max(bbSize.X, bbSize.Z), 10.5, 25.0)
+		local pivot = model:GetPivot()
+		local localOff = pivot:PointToObjectSpace(bbCF.Position)
+		-- Cegah offset aneh jika model berantakan
+		if localOff.Magnitude > 22 then
+			localOff = Vector3.zero
+		end
+		return w, l, localOff
+	end
+	return Config.DefaultCarW, Config.DefaultCarL, Vector3.zero
+end
+
+-- ========================================================================
+-- 9. VEHICLE DISCOVERY REKURSIF + TRACKER BUMPER-TO-BUMPER (ANTI LOMPAT!)
+-- ========================================================================
+local function findTopVehicleModel(inst: Instance): Model?
+	local cur: Instance? = inst
+	local topModel: Model? = nil
+	while cur and cur ~= Workspace do
+		if cur:IsA("Model") then
+			local parent = cur.Parent
+			topModel = cur
+			if parent and (parent == Workspace or parent:IsA("Folder")) then
+				break
+			end
+		end
+		cur = cur.Parent
+	end
+	return topModel
+end
+
+local function isLikelyVehicleModel(mdl: Model, egoModel: Model?): (boolean, boolean)
+	if mdl == egoModel or Players:GetPlayerFromCharacter(mdl) then
+		return false, false
+	end
+	local ok, _, sz = pcall(function()
+		return mdl:GetBoundingBox()
+	end)
+	if not ok or not sz then
+		return false, false
+	end
+	-- Dimensi masuk akal kendaraan (sedan / SUV / truk / bus)
+	if sz.X < 3.0 or sz.Z < 3.0 or sz.X > 32 or sz.Z > 42 or sz.Y < 1.8 or sz.Y > 22 then
+		return false, false
+	end
+	local hasSeat = mdl:FindFirstChildWhichIsA("VehicleSeat", true) ~= nil
+	return true, hasSeat
+end
+
+local function isOccupiedByOtherPlayer(mdl: Model): boolean
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= localPlayer and plr.Character then
+			local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.SeatPart then
+				local occupiedModel = findTopVehicleModel(hum.SeatPart)
+				if occupiedModel == mdl then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function isPoliceVehicle(mdl: Model): boolean
+	local cur: Instance? = mdl
+	while cur and cur ~= Workspace do
+		local name = string.lower(cur.Name)
+		if string.find(name, "police") or string.find(name, "cop") or string.find(name, "patrol") then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function registerVehicleInstant(mdl: Model, isPlayer: boolean, label: string, egoModel: Model?)
+	if mdl == egoModel or cachedVehicleSeen[mdl] or not mdl.Parent then
+		return
+	end
+	if isPoliceVehicle(mdl) and not string.find(string.upper(label), "POLICE", 1, true) then
+		label = "POLICE " .. label
+	end
+	cachedVehicleSeen[mdl] = true
+	table.insert(cachedVehicleModels, {
+		model = mdl,
+		isPlayer = isPlayer,
+		label = label,
+	})
+end
+
+do
+	local tf = Workspace:FindFirstChild("TrafficFolder")
+	if tf then
+		tf.ChildAdded:Connect(function(m)
+			task.defer(function()
+				if m:IsA("Model") and isLikelyVehicleModel(m, cachedEgoModel) then
+					registerVehicleInstant(m, false, m.Name, cachedEgoModel)
+				end
+			end)
+		end)
+	end
+end
+
+local function collectModelsFromContainer(container: Instance, egoModel: Model?, depth: number)
+	if depth > 3 then
+		return
+	end
+	for _, item in ipairs(container:GetChildren()) do
+		if item:IsA("Model") then
+			if not cachedVehicleSeen[item] and item ~= egoModel then
+				local okCar, hasSeat = isLikelyVehicleModel(item, egoModel)
+				if okCar then
+					registerVehicleInstant(item, false, item.Name, egoModel)
+				else
+					-- Bisa jadi folder-model pembungkus subfolder mobil
+					collectModelsFromContainer(item, egoModel, depth + 1)
+				end
+			end
+		elseif item:IsA("Folder") then
+			collectModelsFromContainer(item, egoModel, depth + 1)
+		end
+	end
+end
+
+local function refreshVehicleRegistry(egoPos: Vector3, refFwd: Vector3, egoModel: Model?)
+	local list: { { model: Model, isPlayer: boolean, label: string } } = {}
+	local seen: { [Model]: boolean } = {}
+	if egoModel then
+		seen[egoModel] = true
+	end
+
+	cachedVehicleModels = list
+	cachedVehicleSeen = seen
+
+	-- Mobil player lain ikut masuk registry agar radar mobil lokal dapat mendeteksi mereka.
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= localPlayer and plr.Character then
+			local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.SeatPart then
+				local playerCar = findTopVehicleModel(hum.SeatPart)
+				if playerCar and playerCar ~= egoModel then
+					local okCar = isLikelyVehicleModel(playerCar, egoModel)
+					if okCar then
+						registerVehicleInstant(playerCar, true, plr.Name, egoModel)
+					end
+				end
+			end
+		end
+	end
+
+	-- 2. Pemindaian Rekursif Folder Traffic / Vehicles / Cars (menangkap subfolder lajur!)
+	for _, child in ipairs(Workspace:GetChildren()) do
+		if child:IsA("Folder") or child:IsA("Model") then
+			local lname = string.lower(child.Name)
+			if string.find(lname, "traffic") or string.find(lname, "vehicle") or string.find(lname, "car") or string.find(lname, "npc") or string.find(lname, "police") then
+				collectModelsFromContainer(child, egoModel, 0)
+			end
+		end
+	end
+	local directTraffic = Workspace:FindFirstChild("TrafficFolder", true)
+	if directTraffic then
+		collectModelsFromContainer(directTraffic, egoModel, 0)
+	end
+
+	-- 3. Overlap Box Luas (Termasuk area belakang -85st sampai +290st agar 360° lengkap!)
+	local overlap = OverlapParams.new()
+	overlap.FilterType = Enum.RaycastFilterType.Exclude
+	local excl: { Instance } = { visualsFolder }
+	if egoModel then
+		table.insert(excl, egoModel)
+	end
+	if localPlayer.Character then
+		table.insert(excl, localPlayer.Character)
+	end
+	overlap.FilterDescendantsInstances = excl
+
+	local boxCenter = egoPos + refFwd * 105 + Vector3.new(0, 4, 0)
+	local boxCF = CFrame.lookAt(boxCenter, boxCenter + refFwd)
+	local parts = Workspace:GetPartBoundsInBox(boxCF, Vector3.new(135, 22, 380), overlap)
+	for _, part in ipairs(parts) do
+		if part:IsA("VehicleSeat") or part.AssemblyLinearVelocity.Magnitude > 1.5 or not part.Anchored then
+			local mdl = findTopVehicleModel(part)
+			if mdl and not cachedVehicleSeen[mdl] then
+				local okCar, hasSeat = isLikelyVehicleModel(mdl, egoModel)
+				if okCar then
+					registerVehicleInstant(mdl, false, mdl.Name, egoModel)
+				end
+			end
+		end
+	end
+end
+
+local function updateVehicleTrackers(
+	egoPos: Vector3,
+	egoForwardSpeed: number,
+	egoModel: Model?,
+	lookahead: number
+)
+	local now = os.clock()
+	local visible: { TrackedVehicle } = {}
+	local nNpc = 0
+	local nPlr = 0
+
+	for _, entry in ipairs(cachedVehicleModels) do
+		local mdl = entry.model
+		if mdl.Parent and mdl ~= egoModel then
+			local tr = trackedMap[mdl]
+			local pivot = mdl:GetPivot()
+			local centerOff = tr and tr.centerOffset or Vector3.zero
+			if not tr then
+				local w, l, off = getAccurateCarGeometry(mdl)
+				centerOff = off
+				local posInit = pivot:PointToWorldSpace(centerOff)
+				local prim = mdl.PrimaryPart or mdl:FindFirstChildWhichIsA("BasePart", true)
+				local physVel = prim and prim.AssemblyLinearVelocity or Vector3.zero
+				tr = {
+					model = mdl,
+					isPlayer = entry.isPlayer,
+					isOncoming = false,
+					isCenterNPC = false,
+					laneZone = "TENGAH",
+					label = entry.label,
+					centerOffset = centerOff,
+					pos = posInit,
+					vel = physVel,
+					acc = Vector3.zero,
+					lastUpdate = now,
+					dLong = 0,
+					dLat = 0,
+					bumperGap = 0,
+					latFromMyLane = 0,
+					vLong = 0,
+					vLat = 0,
+					width = w,
+					length = l,
+					ttc = 99,
+					threat = "SAFE",
+				}
+				trackedMap[mdl] = tr
+			end
+
+			local pos = pivot:PointToWorldSpace(tr.centerOffset)
+			local rel = pos - egoPos
+			local dLong = rel:Dot(roadFwd)
+			local dLat = rel:Dot(roadRight)
+
+			-- Cakupan 360°: dari -85st di belakang sampai lookahead+90st di depan
+			if dLong > -120 and dLong < lookahead + 120 and math.abs(dLat - (Flash.curve(dLong))) < 110 then
+				local prim = mdl.PrimaryPart or mdl:FindFirstChildWhichIsA("BasePart", true)
+				local physVel = prim and prim.AssemblyLinearVelocity or Vector3.zero
+				local dt = now - tr.lastUpdate
+				local moved = (pos - tr.pos).Magnitude
+				if moved > 60 + tr.vel.Magnitude * dt * 2 then
+					-- Model NPC dipakai ulang (pindah tempat): buang data lama
+					tr.pos, tr.vel, tr.acc, tr.lastUpdate = pos, physVel, Vector3.zero, now
+				elseif dt > 0.008 and (moved > 0.01 or physVel.Magnitude > 1.5 or dt > 0.15) then
+					local derivedVel = (pos - tr.pos) / dt
+					local rawVel = (physVel.Magnitude > 1.5) and physVel or derivedVel
+					local newVel = tr.vel:Lerp(rawVel, 0.7)
+					local rawAcc = (newVel - tr.vel) / dt
+					tr.acc = tr.acc:Lerp(
+						Vector3.new(math.clamp(rawAcc.X, -40, 40), 0, math.clamp(rawAcc.Z, -40, 40)),
+						0.25
+					)
+					tr.vel = newVel
+					tr.pos = pos
+					tr.lastUpdate = now
+				end
+				tr.isPlayer = entry.isPlayer
+				tr.label = entry.label
+
+				tr.dLong = dLong
+				tr.dLat = dLat
+				tr.bumperGap = dLong - (tr.length * 0.5 + cachedEgoL * 0.5)
+
+				-- Jarak lateral terkompensasi lengkungan jalan dari lajur ego saat ini!
+				local sPos = math.max(0, dLong)
+				local laneCurveAtS = Flash.curve(sPos)
+				tr.latFromMyLane = dLat - laneCurveAtS
+
+				tr.vLong = tr.vel:Dot(roadFwd)
+				tr.vLat = tr.vel:Dot(roadRight)
+				tr.isOncoming = (tr.vLong < -12)
+
+				local vRel = egoForwardSpeed - tr.vLong
+				local posGap = math.max(0, tr.bumperGap)
+				tr.ttc = (tr.bumperGap > -4 and vRel > 1.5) and (posGap / vRel) or 99
+				tr.isCenterNPC = false
+
+				if tr.isOncoming then
+					tr.threat = "ONCOMING"
+				elseif tr.bumperGap > -cachedEgoL and math.abs(tr.latFromMyLane) < (tr.width * 0.65 + cachedEgoW * 0.65) and tr.ttc < 1.8 then
+					tr.threat = "HAZARD"
+				elseif tr.bumperGap > -4 and tr.ttc < 3.2 and math.abs(tr.latFromMyLane) < 16 then
+					tr.threat = "OVERTAKE"
+				elseif dLong > -40 and dLong < 120 and math.abs(dLat) < 34 then
+					tr.threat = "MONITOR"
+				else
+					tr.threat = "SAFE"
+				end
+
+				if tr.isPlayer then
+					nPlr += 1
+				else
+					nNpc += 1
+				end
+				table.insert(visible, tr)
+			end
+		end
+	end
+
+	for mdl, tr in pairs(trackedMap) do
+		if not mdl.Parent or (now - tr.lastUpdate > 3.0) then
+			trackedMap[mdl] = nil
+		end
+	end
+
+	-- URUTKAN STRICT BERDASARKAN JARAK BUMPER TERDEKAT!
+	table.sort(visible, function(a, b)
+		return a.bumperGap < b.bumperGap
+	end)
+
+	activeTargets = visible
+	npcCount = nNpc
+	playerCarCount = nPlr
+end
+
+-- ========================================================================
+-- 10. 360° SURROUND LiDAR & RADAR (ORIGIN DI PUSAT MOBIL -> ANTI TEMBUS!)
+-- ========================================================================
+local function intersectRayRoadBox2D(
+	ox: number, oz: number,
+	dx: number, dz: number,
+	halfW: number, halfL: number,
+	maxT: number
+): number?
+	local tmin = 0.0
+	local tmax = maxT
+
+	if math.abs(dx) < 1e-5 then
+		if ox < -halfW or ox > halfW then
+			return nil
+		end
+	else
+		local invD = 1.0 / dx
+		local t1 = (-halfW - ox) * invD
+		local t2 = (halfW - ox) * invD
+		if t1 > t2 then
+			t1, t2 = t2, t1
+		end
+		if t1 > tmin then
+			tmin = t1
+		end
+		if t2 < tmax then
+			tmax = t2
+		end
+		if tmin > tmax then
+			return nil
+		end
+	end
+
+	if math.abs(dz) < 1e-5 then
+		if oz < -halfL or oz > halfL then
+			return nil
+		end
+	else
+		local invD = 1.0 / dz
+		local t1 = (-halfL - oz) * invD
+		local t2 = (halfL - oz) * invD
+		if t1 > t2 then
+			t1, t2 = t2, t1
+		end
+		if t1 > tmin then
+			tmin = t1
+		end
+		if t2 < tmax then
+			tmax = t2
+		end
+		if tmin > tmax then
+			return nil
+		end
+	end
+
+	return tmin
+end
+
+local function updateSurroundLidar360(egoPos: Vector3, seatFwd: Vector3, egoW: number, egoL: number, egoModel: Model?)
+	local originY = nearGroundY + 1.45
+	local originWorld = Vector3.new(egoPos.X, originY, egoPos.Z)
+
+	-- Raycast fisik cadangan untuk 5 sinar depan utama agar NPC baru spawn/CFrame langsung terdaftar!
+	local physParams = RaycastParams.new()
+	physParams.FilterType = Enum.RaycastFilterType.Exclude
+	local physExcl: { Instance } = { visualsFolder }
+	if egoModel then
+		table.insert(physExcl, egoModel)
+	end
+	if localPlayer.Character then
+		table.insert(physExcl, localPlayer.Character)
+	end
+	physParams.FilterDescendantsInstances = physExcl
+
+	local frontMin = Config.LidarMaxRange
+	local frontHitMdl: Model? = nil
+	local leftSideMin = 99
+	local rightSideMin = 99
+	local rearMin = 99
+
+	local bestOpenScore = -1e6
+	local bestOpenAng = 0
+	local bestOpenDist = 0
+
+	local rxCar = egoW * 0.56
+	local rzCar = egoL * 0.54
+
+	for idx, spec in ipairs(SurroundLidarSpecs) do
+		local angDeg = spec.angleDeg
+		local maxRange = spec.maxRange
+		local rad = math.rad(angDeg)
+		local beamDir = rotateVecY(seatFwd, rad).Unit
+		local dirLat = beamDir:Dot(roadRight)
+		local dirLong = beamDir:Dot(roadFwd)
+
+		-- Jarak tepi bodi mobil (elips) pada sudut sinar ini agar visual sinar keluar dari tepi mobil!
+		local sinA = math.sin(rad)
+		local cosA = math.cos(rad)
+		local edgeRadius = (rxCar * rzCar) / math.max(0.5, math.sqrt((rzCar * sinA) ^ 2 + (rxCar * cosA) ^ 2))
+		local edgeStart = originWorld + beamDir * edgeRadius
+
+		-- Perhitungan tumbukan SELALU dari pusat mobil (originWorld) sehingga mobil mepet MUSTAHIL terlewati!
+		local bestDist = maxRange + edgeRadius
+		local hitType = "CLEAR"
+		local hitModel: Model? = nil
+
+		-- 1. Cek perpotongan analitik OBB 2D dengan SEMUA kendaraan 360° (depan, samping, belakang)
+		for _, tr in ipairs(activeTargets) do
+			if math.abs(tr.dLong) < (maxRange + 35) then
+				local relO = originWorld - tr.pos
+				local ox = relO:Dot(roadRight)
+				local oz = relO:Dot(roadFwd)
+				local hw = (tr.width * 0.5) + 0.55
+				local hl = (tr.length * 0.5) + 0.70
+
+				local tHit = intersectRayRoadBox2D(ox, oz, dirLat, dirLong, hw, hl, bestDist)
+				if tHit ~= nil and tHit < bestDist then
+					bestDist = tHit
+					hitType = "NPC"
+					hitModel = tr.model
+				end
+			end
+		end
+
+		-- 2. Cadangan Physical Raycast pada 5 sinar depan utama (-16°, -8°, 0°, +8°, +16°)
+		-- Jika ada NPC tak terdaftar yang lebih dekat dari hasil OBB, langsung tangkap & daftarkan instan!
+		if spec.sector == "FRONT" and math.abs(angDeg) <= 16 then
+			local physHit = Workspace:Raycast(edgeStart, beamDir * math.max(10, bestDist - edgeRadius), physParams)
+			if physHit then
+				local hitDistFromCenter = edgeRadius + physHit.Distance
+				if hitDistFromCenter < bestDist - 1.5 then
+					local hitMdl = findTopVehicleModel(physHit.Instance)
+					if hitMdl then
+						local okCar, hasSeat = isLikelyVehicleModel(hitMdl, egoModel)
+						if okCar then
+							registerVehicleInstant(hitMdl, false, hitMdl.Name, egoModel)
+							bestDist = hitDistFromCenter
+							hitType = "NPC"
+							hitModel = hitMdl
+						end
+					end
+				end
+			end
+		end
+
+		-- 3. Cek batas tepi jalan (garis kuning kiri/kanan)
+		local stepDist = (spec.sector == "FRONT") and 14 or 8
+		local probeT = math.max(edgeRadius + 2, stepDist)
+		while probeT < bestDist do
+			local pS = dirLong * probeT
+			local pD = dirLat * probeT
+			local lE, rE = sampleCarriagewayAt(math.max(0, pS))
+			if pD < (lE + 0.6) or pD > (rE - 0.6) then
+				bestDist = math.max(edgeRadius + 1.5, probeT - stepDist * 0.45)
+				hitType = "WALL"
+				hitModel = nil
+				break
+			end
+			probeT += stepDist
+		end
+
+		local surfaceDist = math.max(0, bestDist - edgeRadius)
+		local endS = dirLong * bestDist
+		local endD = dirLat * bestDist
+		local _, _, endGY = sampleCarriagewayAt(math.max(0, endS))
+		local endPos = originWorld + beamDir * bestDist
+		endPos = Vector3.new(endPos.X, endGY + 1.45, endPos.Z)
+
+		lidarBeams[idx] = {
+			angleDeg = angDeg,
+			maxRange = maxRange,
+			sector = spec.sector,
+			origin = originWorld,
+			edgeStart = edgeStart,
+			dir = beamDir,
+			hitDist = bestDist,
+			surfaceDist = surfaceDist,
+			hitType = hitType,
+			hitModel = hitModel,
+			endPos = endPos,
+			endS = endS,
+			endD = endD,
+		}
+
+		-- Ringkasan Jarak Terdekat per Sektor 360°
+		if spec.sector == "FRONT" then
+			if math.abs(angDeg) <= 16 and hitType == "NPC" and surfaceDist < frontMin then
+				frontMin = surfaceDist
+				frontHitMdl = hitModel
+			end
+			local openScore = surfaceDist - math.abs(angDeg) * 1.15
+			if hitType == "WALL" then
+				openScore -= 35
+			end
+			if openScore > bestOpenScore then
+				bestOpenScore = openScore
+				bestOpenAng = angDeg
+				bestOpenDist = surfaceDist
+			end
+		elseif spec.sector == "SIDE_L" or spec.sector == "FRONT_L" then
+			if hitType == "NPC" and surfaceDist < leftSideMin then
+				leftSideMin = surfaceDist
+			end
+		elseif spec.sector == "SIDE_R" or spec.sector == "FRONT_R" then
+			if hitType == "NPC" and surfaceDist < rightSideMin then
+				rightSideMin = surfaceDist
+			end
+		elseif spec.sector == "REAR" then
+			if hitType == "NPC" and surfaceDist < rearMin then
+				rearMin = surfaceDist
+			end
+		end
+	end
+
+	lidarFrontMinDist = frontMin
+	lidarFrontHitModel = frontHitMdl
+	lidarLeftSideMin = leftSideMin
+	lidarRightSideMin = rightSideMin
+	lidarRearMin = rearMin
+	lidarBestOpenAngle = bestOpenAng
+	lidarBestOpenDist = bestOpenDist
+
+	local fStr = (frontHitMdl ~= nil) and string.format("D:%dst", math.floor(frontMin)) or "D:OK"
+	local lStr = (leftSideMin < 24) and string.format("Kr:%d!", math.floor(leftSideMin)) or "Kr:OK"
+	local rStr = (rightSideMin < 24) and string.format("Kn:%d!", math.floor(rightSideMin)) or "Kn:OK"
+	local bStr = (rearMin < 32) and string.format("Bl:%d!", math.floor(rearMin)) or "Bl:OK"
+	lidarStatusText = string.format("%s %s %s %s", fStr, lStr, rStr, bStr)
+end
+
+local function getLidarSupportForTarget(targetLat: number, evalS: number, seatFwd: Vector3): number
+	local toTarget = (roadFwd * evalS + roadRight * targetLat)
+	if toTarget.Magnitude < 1e-3 then
+		return Config.LidarMaxRange * 0.5
+	end
+	local wantAngDeg = math.deg(angleBetweenXZ(seatFwd, toTarget.Unit))
+
+	local sumDist = 0
+	local sumW = 0
+	for _, b in ipairs(lidarBeams) do
+		if b.sector == "FRONT" or b.sector == "FRONT_L" or b.sector == "FRONT_R" then
+			local diff = math.abs(b.angleDeg - wantAngDeg)
+			if diff <= 14 then
+				local w = 1 - (diff / 15)
+				local effD = (b.hitType == "WALL") and math.min(b.surfaceDist, 75) or b.surfaceDist
+				sumDist += effD * w
+				sumW += w
+			end
+		end
+	end
+	if sumW < 1e-4 then
+		return 60
+	end
+	return sumDist / sumW
+end
+
+-- ========================================================================
+-- 11. ANALISA KORIDOR KERAMAIAN NPC (JALAN UTAMA = BANYAK NPC, TOLAK SEPI!)
+-- ========================================================================
+local function updateNpcMainCorridor()
+	type CandNpc = {
+		tr: TrackedVehicle,
+		d0: number,
+		s: number,
+		w: number,
+		unitV: Vector3,
+		hasFlow: boolean,
+	}
+
+	local cands: { CandNpc } = {}
+	local cosFlowGate = math.cos(math.rad(42))
+
+	for _, tr in ipairs(activeTargets) do
+		if not tr.isOncoming and tr.dLong > -24 and tr.dLong < 245 and math.abs(tr.dLat) < 72 then
+			local flatV = Vector3.new(tr.vel.X, 0, tr.vel.Z)
+			local spd = flatV.Magnitude
+			local isMovingSameWay = (spd > 8 and tr.vLong > 5)
+			local isNpcSlow = (not tr.isPlayer and spd <= 8 and tr.dLong > 0 and tr.dLong < 160)
+
+			if isMovingSameWay or isNpcSlow then
+				local sPos = math.max(0, tr.dLong)
+				local curveShift = Flash.curve(sPos)
+				local d0 = tr.dLat - curveShift
+				local weight = (tr.isPlayer and 0.65 or 1.45) * (1 / (1 + 0.006 * sPos))
+
+				local unitV = roadFwd
+				local hasFlow = false
+				if spd > 14 then
+					local uv = flatV / spd
+					if uv:Dot(roadFwd) >= cosFlowGate then
+						unitV = uv
+						hasFlow = true
+					end
+				end
+
+				table.insert(cands, {
+					tr = tr,
+					d0 = d0,
+					s = sPos,
+					w = weight,
+					unitV = unitV,
+					hasFlow = hasFlow,
+				})
+			end
+		end
+	end
+
+	if #cands == 0 then
+		npcCorridor.valid = false
+		npcCorridor.packCount = 0
+		npcCorridor.flowValid = false
+		trafficFlowCount = 0
+		return
+	end
+
+	local halfWin = (Config.MaxCarriagewayWidth * 0.5) + 2.0
+	local bestCenter = roadA0
+	local bestScore = -1
+
+	for _, c in ipairs(cands) do
+		local score = 0
+		for _, o in ipairs(cands) do
+			if math.abs(o.d0 - c.d0) <= halfWin then
+				score += o.w
+			end
+		end
+		score -= math.abs(c.d0 - roadA0) * 0.015
+		if score > bestScore then
+			bestScore = score
+			bestCenter = c.d0
+		end
+	end
+
+	local minD0 = 1e6
+	local maxD0 = -1e6
+	local count = 0
+	local flowX, flowZ, flowW, flowN = 0, 0, 0, 0
+
+	for _, c in ipairs(cands) do
+		if math.abs(c.d0 - bestCenter) <= halfWin then
+			count += 1
+			local leftEdge = c.d0 - (c.tr.width * 0.5)
+			local rightEdge = c.d0 + (c.tr.width * 0.5)
+			if leftEdge < minD0 then
+				minD0 = leftEdge
+			end
+			if rightEdge > maxD0 then
+				maxD0 = rightEdge
+			end
+
+			if c.hasFlow then
+				flowX += c.unitV.X * c.w
+				flowZ += c.unitV.Z * c.w
+				flowW += c.w
+				flowN += 1
+			end
+		end
+	end
+
+	local cosGate = math.cos(math.rad(36))
+	for _, tr in ipairs(activeTargets) do
+		if tr.isOncoming and tr.dLong > -20 and tr.dLong < 165 and math.abs(tr.dLat) < 62 then
+			local flatV = Vector3.new(tr.vel.X, 0, tr.vel.Z)
+			local spd = flatV.Magnitude
+			if spd > 16 then
+				local uv = flatV / spd
+				if uv:Dot(roadFwd) <= -cosGate then
+					flowX -= uv.X * 0.65
+					flowZ -= uv.Z * 0.65
+					flowW += 0.65
+					flowN += 1
+				end
+			end
+		end
+	end
+
+	npcCorridor.valid = (count >= 1)
+	npcCorridor.packCount = count
+	npcCorridor.minD0 = minD0
+	npcCorridor.maxD0 = maxD0
+	npcCorridor.centerD0 = (minD0 + maxD0) * 0.5
+	npcCorridor.spanWidth = math.max(8, maxD0 - minD0)
+
+	if flowW > 0.1 then
+		local fv = Vector3.new(flowX, 0, flowZ)
+		if fv.Magnitude > 1e-4 then
+			npcCorridor.flowDir = fv.Unit
+			npcCorridor.flowValid = true
+		else
+			npcCorridor.flowValid = false
+		end
+	else
+		npcCorridor.flowValid = false
+	end
+	trafficFlowCount = flowN
+end
+
+-- ========================================================================
+-- 12. ANALISA MAP & DETEKTOR MARKA PUTUS-PUTUS
+-- ========================================================================
+local function hasAnyKeyword(text: string, keywords: { string }): boolean
+	local lower = string.lower(text)
+	for _, kw in ipairs(keywords) do
+		if string.find(lower, kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isRampOrSideRoadPart(part: BasePart): boolean
+	if hasAnyKeyword(part.Name, RampBlockKeywords) then
+		return true
+	end
+	local parent = part.Parent
+	if parent and parent ~= Workspace and hasAnyKeyword(parent.Name, RampBlockKeywords) then
+		return true
+	end
+	return false
+end
+
+local function colorDistance(c1: Color3, c2: Color3): number
+	local dr = c1.R - c2.R
+	local dg = c1.G - c2.G
+	local db = c1.B - c2.B
+	return math.sqrt(dr * dr + dg * dg + db * db)
+end
+
+local function isCompatibleMainRoadPart(part: BasePart): boolean
+	if OffroadMaterials[part.Material] then
+		return false
+	end
+	if isRampOrSideRoadPart(part) then
+		return false
+	end
+	if part.Size.Y <= 0.5 and math.min(part.Size.X, part.Size.Z) <= 2.4 then
+		return true
+	end
+	if hasLockedMainRoad and mainRoadColor then
+		if colorDistance(part.Color, mainRoadColor) > 0.48 and part.Parent ~= mainRoadParent then
+			return false
+		end
+	end
+	return true
+end
+
+local function buildStaticMapOverlapParams(egoModel: Model?): OverlapParams
+	local params = OverlapParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local excl: { Instance } = { visualsFolder }
+	if egoModel then
+		table.insert(excl, egoModel)
+	end
+	if localPlayer.Character then
+		table.insert(excl, localPlayer.Character)
+	end
+	for _, entry in ipairs(cachedVehicleModels) do
+		if entry.model.Parent then
+			table.insert(excl, entry.model)
+		end
+	end
+	local tf = Workspace:FindFirstChild("TrafficFolder", true)
+	if tf then
+		table.insert(excl, tf)
+	end
+	params.FilterDescendantsInstances = excl
+	return params
+end
+
+local function scanMapDashedMarkings(egoPos: Vector3, egoModel: Model?)
+	local params = buildStaticMapOverlapParams(egoModel)
+	local boxCenter = egoPos + roadFwd * 68 + roadRight * roadA0
+	boxCenter = Vector3.new(boxCenter.X, nearGroundY + 0.6, boxCenter.Z)
+	local boxCF = CFrame.lookAt(boxCenter, boxCenter + roadFwd)
+
+	local scanW = math.clamp(Config.MaxCarriagewayWidth + 14, 48, 82)
+	local parts = Workspace:GetPartBoundsInBox(boxCF, Vector3.new(scanW, 5.5, 145), params)
+
+	local found: { MarkaSample } = {}
+	local sumDirX, sumDirZ, sumDirW = 0, 0, 0
+	local dashedOffsets: { number } = {}
+	local dashedCount = 0
+
+	local cosAlignGate = math.cos(math.rad(30))
+	local curHalfL = math.max(smoothHalfLeft, 24)
+	local curHalfR = math.max(smoothHalfRight, 24)
+
+	for _, part in ipairs(parts) do
+		if part.Anchored and part.Transparency < 0.85 and not isRampOrSideRoadPart(part) then
+			local sz = part.Size
+			if sz.Y <= 0.65 then
+				local sMin = math.min(sz.X, sz.Z)
+				local sMax = math.max(sz.X, sz.Z)
+				if sMin >= 0.12 and sMin <= 2.4 and sMax >= 1.8 and sMax <= 90 and (sMax / math.max(sMin, 0.05)) >= 1.8 then
+					local pPos = part.Position
+					local rel = pPos - egoPos
+					local sVal = rel:Dot(roadFwd)
+					local dVal = rel:Dot(roadRight)
+
+					local expectedCenter = roadA0 + roadA1 * math.max(0, sVal) + roadA2 * math.max(0, sVal) * math.max(0, sVal)
+					local relFromCenter = dVal - expectedCenter
+
+					if sVal >= -6 and sVal <= 135 and relFromCenter >= -(curHalfL + 3.0) and relFromCenter <= (curHalfR + 3.0) then
+						local col = part.Color
+						local isWhite = (col.R > 0.68 and col.G > 0.68 and col.B > 0.68)
+						local isYellow = (col.R > 0.70 and col.G > 0.52 and col.B < 0.45)
+						local nameMatch = hasAnyKeyword(part.Name, MarkaKeywords)
+							or (part.Parent ~= nil and hasAnyKeyword(part.Parent.Name, MarkaKeywords))
+
+						if nameMatch or isWhite or isYellow then
+							local longAxis = (sz.Z >= sz.X) and part.CFrame.LookVector or part.CFrame.RightVector
+							local flatAxis = Vector3.new(longAxis.X, 0, longAxis.Z)
+							if flatAxis.Magnitude > 0.1 then
+								flatAxis = flatAxis.Unit
+								if flatAxis:Dot(roadFwd) < 0 then
+									flatAxis = -flatAxis
+								end
+
+								if flatAxis:Dot(roadFwd) >= cosAlignGate then
+									local isDashed = (sMax <= 26.0)
+									local isInterior = (relFromCenter > -(curHalfL - 3.0) and relFromCenter < (curHalfR - 3.0))
+									local w = (nameMatch and 1.8 or 1.1) * (isDashed and 1.35 or 0.9) * (1 / (1 + 0.012 * math.max(0, sVal)))
+
+									table.insert(found, {
+										pos = pPos,
+										dir = flatAxis,
+										s = sVal,
+										d = dVal,
+										length = sMax,
+										width = sMin,
+										isDashed = isDashed,
+										weight = w,
+									})
+
+									sumDirX += flatAxis.X * w
+									sumDirZ += flatAxis.Z * w
+									sumDirW += w
+
+									if isDashed and isInterior then
+										dashedCount += 1
+										table.insert(dashedOffsets, dVal - (roadA1 * math.max(0, sVal) + roadA2 * math.max(0, sVal) * math.max(0, sVal)))
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	detectedMarkas = found
+	detectedDashedCount = dashedCount
+
+	if sumDirW > 0.4 then
+		local v = Vector3.new(sumDirX, 0, sumDirZ)
+		if v.Magnitude > 1e-4 then
+			markaHeadingDir = v.Unit
+			markaHeadingValid = true
+		else
+			markaHeadingValid = false
+		end
+	else
+		markaHeadingValid = false
+	end
+
+	markaCenterD = nil
+	if #dashedOffsets >= 2 then
+		table.sort(dashedOffsets)
+		local clusters: { { sum: number, count: number } } = {}
+		for _, off in ipairs(dashedOffsets) do
+			local last = clusters[#clusters]
+			if last and math.abs(off - (last.sum / last.count)) <= 3.6 then
+				last.sum += off
+				last.count += 1
+			else
+				table.insert(clusters, { sum = off, count = 1 })
+			end
+		end
+
+		local validClusters: { number } = {}
+		for _, cl in ipairs(clusters) do
+			if cl.count >= 2 or #clusters <= 2 then
+				table.insert(validClusters, cl.sum / cl.count)
+			end
+		end
+
+		if #validClusters >= 2 then
+			markaCenterD = (validClusters[1] + validClusters[#validClusters]) * 0.5
+			local gapSum = 0
+			local gapN = 0
+			for i = 1, #validClusters - 1 do
+				local g = validClusters[i + 1] - validClusters[i]
+				if g >= 8.0 and g <= 20.0 then
+					gapSum += g
+					gapN += 1
+				end
+			end
+			if gapN > 0 then
+				detectedLaneWidth += ((gapSum / gapN) - detectedLaneWidth) * 0.25
+			end
+		elseif #validClusters == 1 then
+			if not npcCorridor.valid or npcCorridor.spanWidth < 26 then
+				markaCenterD = validClusters[1]
+			end
+		end
+	else
+		detectedLaneWidth += (math.clamp(detectedRoadWidth / 3, 10.5, 18.0) - detectedLaneWidth) * 0.15
+	end
+end
+
+-- ========================================================================
+-- 13. ROAD SCANNER PENUH 3 LAJUR + TOLAK JALAN SEPI BERBASIS KORIDOR NPC
+-- ========================================================================
+local function buildRoadRaycastParams(egoModel: Model?): RaycastParams
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local excl: { Instance } = { visualsFolder }
+	if egoModel then
+		table.insert(excl, egoModel)
+	end
+	if localPlayer.Character then
+		table.insert(excl, localPlayer.Character)
+	end
+	for _, entry in ipairs(cachedVehicleModels) do
+		if entry.model.Parent then
+			table.insert(excl, entry.model)
+		end
+	end
+	local tf = Workspace:FindFirstChild("TrafficFolder", true)
+	if tf then
+		table.insert(excl, tf)
+	end
+	params.FilterDescendantsInstances = excl
+	return params
+end
+
+local function probeFull3LaneSlice(
+	egoPos: Vector3,
+	sDist: number,
+	seedLat: number,
+	refY: number,
+	oncomingLeftWall: number,
+	oncomingRightWall: number,
+	params: RaycastParams
+): (number, number, number, boolean, boolean)
+	local centerPos = egoPos + roadFwd * sDist + roadRight * seedLat
+	local maxScan = math.max(Config.MaxCarriagewayWidth + 18, 74)
+
+	local lowOrigin = Vector3.new(centerPos.X, refY + 1.15, centerPos.Z)
+	local highOrigin = Vector3.new(centerPos.X, refY + 2.65, centerPos.Z)
+
+	local hitL1 = Workspace:Raycast(lowOrigin, -roadRight * maxScan, params)
+	local hitL2 = Workspace:Raycast(highOrigin, -roadRight * maxScan, params)
+	local hitR1 = Workspace:Raycast(lowOrigin, roadRight * maxScan, params)
+	local hitR2 = Workspace:Raycast(highOrigin, roadRight * maxScan, params)
+
+	local wallLeftDist = maxScan
+	local hasLeftWall = false
+	if hitL1 then
+		wallLeftDist = math.min(wallLeftDist, hitL1.Distance)
+		hasLeftWall = true
+	end
+	if hitL2 then
+		wallLeftDist = math.min(wallLeftDist, hitL2.Distance)
+		hasLeftWall = true
+	end
+
+	local wallRightDist = maxScan
+	local hasRightWall = false
+	if hitR1 then
+		wallRightDist = math.min(wallRightDist, hitR1.Distance)
+		hasRightWall = true
+	end
+	if hitR2 then
+		wallRightDist = math.min(wallRightDist, hitR2.Distance)
+		hasRightWall = true
+	end
+
+	local hardLeftLimit = math.max(seedLat - wallLeftDist + 0.8, oncomingLeftWall)
+	local hardRightLimit = math.min(seedLat + wallRightDist - 0.8, oncomingRightWall)
+
+	local seedHit = Workspace:Raycast(Vector3.new(centerPos.X, refY + 6.5, centerPos.Z), Vector3.new(0, -16, 0), params)
+	local seedY = seedHit and seedHit.Position.Y or refY
+	local sliceValid = seedHit ~= nil and isCompatibleMainRoadPart(seedHit.Instance)
+
+	local leftBound = seedLat
+	local rightBound = seedLat
+	local step = 2.2
+
+	local prevY = seedY
+	local curLat = seedLat - step
+	while curLat >= hardLeftLimit do
+		local p = egoPos + roadFwd * sDist + roadRight * curLat
+		local gHit = Workspace:Raycast(Vector3.new(p.X, prevY + 4.5, p.Z), Vector3.new(0, -11, 0), params)
+		if not gHit or not isCompatibleMainRoadPart(gHit.Instance) or math.abs(gHit.Position.Y - prevY) > 1.35 then
+			break
+		end
+		leftBound = curLat
+		prevY = gHit.Position.Y
+		curLat -= step
+	end
+
+	prevY = seedY
+	curLat = seedLat + step
+	while curLat <= hardRightLimit do
+		local p = egoPos + roadFwd * sDist + roadRight * curLat
+		local gHit = Workspace:Raycast(Vector3.new(p.X, prevY + 4.5, p.Z), Vector3.new(0, -11, 0), params)
+		if not gHit or not isCompatibleMainRoadPart(gHit.Instance) or math.abs(gHit.Position.Y - prevY) > 1.35 then
+			break
+		end
+		rightBound = curLat
+		prevY = gHit.Position.Y
+		curLat += step
+	end
+
+	local curveShift = roadA1 * sDist + roadA2 * sDist * sDist
+	local npcMinAtS = npcCorridor.minD0 + curveShift
+	local npcMaxAtS = npcCorridor.maxD0 + curveShift
+	local npcCenterAtS = npcCorridor.centerD0 + curveShift
+
+	if npcCorridor.valid then
+		local desiredNpcL = math.max(hardLeftLimit, npcMinAtS - 3.2)
+		local desiredNpcR = math.min(hardRightLimit, npcMaxAtS + 3.2)
+		if desiredNpcL < leftBound and (rightBound - desiredNpcL) <= (Config.MaxCarriagewayWidth + 8) then
+			leftBound = desiredNpcL
+		end
+		if desiredNpcR > rightBound and (desiredNpcR - leftBound) <= (Config.MaxCarriagewayWidth + 8) then
+			rightBound = desiredNpcR
+		end
+	end
+
+	local clippedEmptySide = false
+	local rawWidth = rightBound - leftBound
+	local minRequiredForNpcs = npcCorridor.valid and math.min(Config.MaxCarriagewayWidth, npcCorridor.spanWidth + 8.5) or 0
+	local nominalW = math.clamp(math.max(lockedMainWidth, minRequiredForNpcs), 34, Config.MaxCarriagewayWidth)
+	local widenThreshold = nominalW + 6.5
+
+	if rawWidth > widenThreshold then
+		clippedEmptySide = true
+		if npcCorridor.valid and npcCorridor.packCount >= 1 then
+			local needL = npcMinAtS - 3.5
+			local needR = npcMaxAtS + 3.5
+			local emptyLeft = math.max(0, needL - leftBound)
+			local emptyRight = math.max(0, rightBound - needR)
+
+			if emptyRight > emptyLeft + 4.0 then
+				rightBound = math.max(needR, math.min(rightBound, leftBound + nominalW))
+			elseif emptyLeft > emptyRight + 4.0 then
+				leftBound = math.min(needL, math.max(leftBound, rightBound - nominalW))
+			else
+				local halfNom = nominalW * 0.5
+				leftBound = math.max(leftBound, math.min(needL, npcCenterAtS - halfNom))
+				rightBound = math.min(rightBound, math.max(needR, npcCenterAtS + halfNom))
+			end
+		elseif markaCenterD ~= nil then
+			local mCenterAtS = markaCenterD + curveShift
+			local halfNom = nominalW * 0.5
+			leftBound = math.max(leftBound, mCenterAtS - halfNom)
+			rightBound = math.min(rightBound, mCenterAtS + halfNom)
+		else
+			local expCenter = roadA0 + curveShift
+			if hasRightWall and not hasLeftWall then
+				leftBound = math.max(leftBound, rightBound - nominalW)
+			elseif hasLeftWall and not hasRightWall then
+				rightBound = math.min(rightBound, leftBound + nominalW)
+			else
+				local halfNom = nominalW * 0.5
+				leftBound = math.max(leftBound, expCenter - halfNom)
+				rightBound = math.min(rightBound, expCenter + halfNom)
+			end
+		end
+	end
+
+	if (rightBound - leftBound) < 14 then
+		leftBound = math.min(leftBound, seedLat - 12)
+		rightBound = math.max(rightBound, seedLat + 12)
+	end
+
+	return leftBound, rightBound, seedY, sliceValid, clippedEmptySide
+end
+
+local function updateWorldRoadFrame(
+	egoPos: Vector3,
+	seatFwd: Vector3,
+	egoSpeedAlongRoad: number,
+	egoModel: Model?,
+	scanDt: number
+)
+	local jumpDist = (egoPos - lastRoadRefPos).Magnitude
+	if not roadFrameReady or jumpDist > 45 then
+		resetRoadFrame(egoPos, seatFwd)
+	end
+
+	local deltaPos = egoPos - lastRoadRefPos
+	local dsEgo = deltaPos:Dot(roadFwd)
+	local ddEgo = deltaPos:Dot(roadRight)
+	lastRoadRefPos = egoPos
+
+	roadA0 = (roadA0 + roadA1 * dsEgo + roadA2 * dsEgo * dsEgo) - ddEgo
+	roadA1 = roadA1 + 2 * roadA2 * dsEgo
+
+	if egoSpeedAlongRoad > 8 and math.abs(roadCurvature) > 1e-4 then
+		local ffYaw = math.clamp(-egoSpeedAlongRoad * roadCurvature * scanDt, -0.06, 0.06)
+		setRoadHeadingUnit(rotateVecY(roadFwd, ffYaw))
+		roadA1 += math.tan(ffYaw)
+	end
+
+	updateNpcMainCorridor()
+
+	local params = buildRoadRaycastParams(egoModel)
+	local downHit = Workspace:Raycast(egoPos + Vector3.new(0, 3.2, 0), Vector3.new(0, -16, 0), params)
+	local baseGroundY = downHit and downHit.Position.Y or (egoPos.Y - 3)
+	nearGroundY += (baseGroundY - nearGroundY) * math.clamp(scanDt * 12, 0.2, 0.6)
+
+	if downHit then
+		if downHit.Normal.Y > 0.65 then
+			smoothedRoadNormal = smoothedRoadNormal:Lerp(downHit.Normal, 0.22).Unit
+		end
+		local hitPart = downHit.Instance
+		if not OffroadMaterials[hitPart.Material] and not isRampOrSideRoadPart(hitPart) then
+			if hitPart.Size.Y > 0.5 or math.min(hitPart.Size.X, hitPart.Size.Z) > 3.5 then
+				if not hasLockedMainRoad or egoSpeedAlongRoad > 20 then
+					mainRoadColor = hitPart.Color
+					mainRoadParent = hitPart.Parent
+					hasLockedMainRoad = true
+				end
+			end
+		end
+	else
+		smoothedRoadNormal = smoothedRoadNormal:Lerp(Vector3.yAxis, 0.16).Unit
+	end
+
+	local oncomingLeftLimit = -999
+	local oncomingRightLimit = 999
+	local sawLeftOncoming = false
+	local sawRightOncoming = false
+
+	for _, tr in ipairs(activeTargets) do
+		if tr.isOncoming and tr.dLong > -15 and tr.dLong < 175 then
+			if tr.dLat < -4 then
+				oncomingLeftLimit = math.max(oncomingLeftLimit, tr.dLat + tr.width * 0.6 + 3.5)
+				sawLeftOncoming = true
+			elseif tr.dLat > 4 then
+				oncomingRightLimit = math.min(oncomingRightLimit, tr.dLat - tr.width * 0.6 - 3.5)
+				sawRightOncoming = true
+			end
+		end
+	end
+
+	if sawLeftOncoming then
+		oncomingSideText = "MEDIAN KIRI"
+	elseif sawRightOncoming then
+		oncomingSideText = "MEDIAN KANAN"
+	else
+		oncomingSideText = "1 JALUR OK"
+	end
+
+	local l0, r0, _, v0, clip0 = probeFull3LaneSlice(
+		egoPos, 0, 0, baseGroundY, oncomingLeftLimit, oncomingRightLimit, params
+	)
+	local c0 = (l0 + r0) * 0.5
+	local fitPts: { { s: number, d: number, w: number } } = {}
+	local pcaPts: { { pos: Vector3, w: number } } = {}
+	local newSlices: { RoadSlice } = {}
+	local validCount = 0
+	local halfLSum, halfRSum, halfW = 0, 0, 0
+	local anyRampClipped = clip0
+
+	if v0 then
+		validCount += 1
+		table.insert(fitPts, { s = 0, d = c0, w = 1.45 })
+		table.insert(pcaPts, { pos = egoPos + roadRight * c0, w = 1.45 })
+		halfLSum += (c0 - l0) * 1.45
+		halfRSum += (r0 - c0) * 1.45
+		halfW += 1.45
+	end
+
+	local prevY = baseGroundY
+	for _, sDist in ipairs(Config.RoadScanDistances) do
+		local curveShift = roadA1 * sDist + roadA2 * sDist * sDist
+		local predCenter = math.clamp(roadA0 + curveShift, -90, 90)
+
+		if npcCorridor.valid and npcCorridor.packCount >= 2 then
+			local npcPred = math.clamp(npcCorridor.centerD0 + curveShift, -90, 90)
+			predCenter = predCenter * 0.45 + npcPred * 0.55
+		elseif markaCenterD ~= nil then
+			local markaPred = math.clamp(markaCenterD + curveShift, -90, 90)
+			predCenter = predCenter * 0.55 + markaPred * 0.45
+		end
+
+		local shiftOnL = (oncomingLeftLimit > -500) and (oncomingLeftLimit + (predCenter - c0)) or -999
+		local shiftOnR = (oncomingRightLimit < 500) and (oncomingRightLimit + (predCenter - c0)) or 999
+
+		local lB, rB, sY, valid, clipped = probeFull3LaneSlice(
+			egoPos, sDist, predCenter, prevY, shiftOnL, shiftOnR, params
+		)
+		if clipped then
+			anyRampClipped = true
+		end
+
+		local cB = (lB + rB) * 0.5
+		local wDist = (1 / (1 + 0.011 * sDist)) * (clipped and 0.65 or 1.0)
+		local sliceWorldCenter = egoPos + roadFwd * sDist + roadRight * cB
+
+		table.insert(newSlices, {
+			s = sDist,
+			left = lB,
+			right = rB,
+			center = cB,
+			halfL = math.max(8, cB - lB),
+			halfR = math.max(8, rB - cB),
+			groundY = sY,
+			worldCenter = sliceWorldCenter,
+			valid = valid,
+		})
+
+		if valid then
+			validCount += 1
+			table.insert(fitPts, { s = sDist, d = cB, w = wDist })
+			if sDist <= 96 then
+				table.insert(pcaPts, { pos = sliceWorldCenter, w = wDist })
+			end
+			if not clipped then
+				halfLSum += math.max(8, cB - lB) * wDist
+				halfRSum += math.max(8, rB - cB) * wDist
+				halfW += wDist
+			end
+			prevY = sY
+		end
+	end
+
+	if npcCorridor.valid and npcCorridor.packCount >= 2 then
+		local npcWeight = math.clamp(0.45 * npcCorridor.packCount, 0.7, 2.2)
+		for _, sN in ipairs({ 25, 65, 105 }) do
+			local nD = npcCorridor.centerD0 + roadA1 * sN + roadA2 * sN * sN
+			table.insert(fitPts, { s = sN, d = nD, w = npcWeight * 0.45 })
+		end
+	end
+
+	roadSlices = newSlices
+	if anyRampClipped then
+		rampRejectedText = "TOLAK JALAN SEPI!"
+	elseif npcCorridor.valid and npcCorridor.packCount >= 2 then
+		rampRejectedText = string.format("KORIDOR NPC (%d)", npcCorridor.packCount)
+	else
+		rampRejectedText = "MAIN ROAD OK"
+	end
+
+	local wAlpha = math.clamp(scanDt * 8.0, 0.14, 0.34)
+	if halfW > 0 then
+		local measHalfL = halfLSum / halfW
+		local measHalfR = halfRSum / halfW
+		if npcCorridor.valid then
+			local minHalfSpan = (npcCorridor.spanWidth + 7.5) * 0.5
+			if (measHalfL + measHalfR) < (minHalfSpan * 2) then
+				measHalfL = math.max(measHalfL, minHalfSpan)
+				measHalfR = math.max(measHalfR, minHalfSpan)
+			end
+		end
+		smoothHalfLeft += (measHalfL - smoothHalfLeft) * wAlpha
+		smoothHalfRight += (measHalfR - smoothHalfRight) * wAlpha
+
+		local curW = smoothHalfLeft + smoothHalfRight
+		if not anyRampClipped and curW >= 24 and curW <= Config.MaxCarriagewayWidth then
+			lockedMainWidth += (curW - lockedMainWidth) * 0.15
+		elseif npcCorridor.valid and (npcCorridor.spanWidth + 8.5) > lockedMainWidth then
+			lockedMainWidth = math.min(Config.MaxCarriagewayWidth, npcCorridor.spanWidth + 8.5)
+		end
+	end
+	detectedRoadWidth = math.floor(smoothHalfLeft + smoothHalfRight)
+
+	local fitOk, measA0, measA1, measA2 = fitWeightedQuadratic(fitPts)
+	if fitOk then
+		local polyAlpha = math.clamp(scanDt * 9.5, 0.18, 0.42)
+		roadA0 += (measA0 - roadA0) * polyAlpha
+		roadA1 += (math.clamp(measA1, -0.58, 0.58) - roadA1) * polyAlpha
+		roadA2 += (math.clamp(measA2, -0.0085, 0.0085) - roadA2) * (polyAlpha * 0.78)
+	else
+		roadA2 *= 0.90
+	end
+
+	local denom = (1 + roadA1 * roadA1)
+	roadCurvature = (2 * roadA2) / (denom * math.sqrt(denom))
+
+	local wTotal = 0
+	local deltaPsiWeighted = 0
+
+	if npcCorridor.flowValid then
+		local deltaFromNpc = angleBetweenXZ(roadFwd, npcCorridor.flowDir)
+		local wNpcFlow = math.min(0.95 * math.max(1, trafficFlowCount), 3.4)
+		deltaPsiWeighted += wNpcFlow * deltaFromNpc
+		wTotal += wNpcFlow
+	end
+
+	if markaHeadingValid then
+		local deltaFromMarka = angleBetweenXZ(roadFwd, markaHeadingDir)
+		local wMarka = math.min(1.5 + detectedDashedCount * 0.25, 3.0)
+		deltaPsiWeighted += wMarka * deltaFromMarka
+		wTotal += wMarka
+	end
+
+	if fitOk and validCount >= 3 then
+		local deltaFromFit = -math.atan(math.clamp(measA1, -0.55, 0.55))
+		local wFit = (anyRampClipped and 0.35 or 0.72) * math.clamp(validCount / 5, 0.4, 1.0)
+		deltaPsiWeighted += wFit * deltaFromFit
+		wTotal += wFit
+	end
+
+	local pcaOk, pcaDir, linearity = computeWeightedPCA(pcaPts, roadFwd)
+	roadPCALinearity = linearity
+	if pcaOk and linearity > 0.65 then
+		local deltaFromPCA = angleBetweenXZ(roadFwd, pcaDir)
+		local wPCA = 0.48 * linearity * linearity
+		deltaPsiWeighted += wPCA * (deltaFromPCA * 0.75)
+		wTotal += wPCA
+	end
+
+	kalmanP = math.clamp(kalmanP + kalmanQ * scanDt, 0.002, 0.25)
+	if wTotal > 0.05 then
+		local measVar = 1 / wTotal
+		local K = kalmanP / (kalmanP + measVar)
+		local innovation = deltaPsiWeighted / wTotal
+		local deltaApply = math.clamp(K * innovation, -0.075, 0.075)
+
+		if math.abs(deltaApply) > 1e-4 then
+			setRoadHeadingUnit(rotateVecY(roadFwd, deltaApply))
+			roadA1 += math.tan(deltaApply)
+		end
+		kalmanP = math.max(0.002, (1 - K) * kalmanP)
+	end
+
+	local egoVsRoadDot = seatFwd:Dot(roadFwd)
+	if validCount == 0 or egoVsRoadDot < math.cos(math.rad(68)) then
+		lostRoadAccum += scanDt
+		if lostRoadAccum > 0.42 then
+			resetRoadFrame(egoPos, seatFwd)
+		end
+	else
+		lostRoadAccum = 0
+	end
+
+	lastEgoHeadingErr = angleBetweenXZ(roadFwd, seatFwd)
+end
+
+-- ========================================================================
+-- 14. TEMBOK VIRTUAL + STRICT NEAREST-FIRST PLANNER (ANTI LOMPAT MOBIL!)
+-- ========================================================================
+local function classifyNpcZone(dLat: number, roadL: number, roadR: number): string
+	local roadW = math.max(14, roadR - roadL)
+	local frac = (dLat - roadL) / roadW
+	if frac < 0.34 then
+		return "KIRI"
+	elseif frac > 0.66 then
+		return "KANAN"
+	else
+		return "TENGAH"
+	end
+end
+
+local function isNpcClearedByWall(tr: TrackedVehicle, egoL: number): boolean
+	local wallS = tr.dLong + (tr.length * 0.5)
+	local egoRearS = -(egoL * 0.5)
+	return (egoRearS - wallS) >= Config.RearWallClearMargin
+end
+
+local function updateVirtualClearanceWall(
+	targetNpc: TrackedVehicle?,
+	egoL: number,
+	isActiveBlocker: boolean
+): boolean
+	local now = os.clock()
+	if not targetNpc then
+		if now > wallState.clearedFlashUntil then
+			wallState.active = false
+			wallState.mode = "OFF"
+			wallState.model = nil
+			wallState.cleared = false
+			wallState.labelText = "MENCARI NPC..."
+		end
+		return true
+	end
+
+	local sPos = targetNpc.dLong
+	local roadL, roadR, gY = sampleCarriagewayAt(math.max(0, sPos))
+	local laneW = math.clamp(detectedLaneWidth, 10.5, 18.0)
+	local zone = classifyNpcZone(targetNpc.dLat, roadL, roadR)
+	targetNpc.laneZone = zone
+	targetNpc.isCenterNPC = (zone == "TENGAH")
+
+	local npcL = targetNpc.dLat - (targetNpc.width * 0.5)
+	local npcR = targetNpc.dLat + (targetNpc.width * 0.5)
+	local wallLeft: number
+	local wallRight: number
+	local spanDesc: string
+
+	if zone == "KIRI" then
+		wallLeft = math.max(roadL, npcL - 0.8)
+		wallRight = math.min(roadR, npcR + laneW * 2.0)
+		spanDesc = "KIRI->+2KN"
+	elseif zone == "KANAN" then
+		wallLeft = math.max(roadL, npcL - laneW * 2.0)
+		wallRight = math.min(roadR, npcR + 0.8)
+		spanDesc = "KANAN->+2KR"
+	else
+		wallLeft = math.max(roadL, npcL - laneW * 1.55)
+		wallRight = math.min(roadR, npcR + laneW * 1.55)
+		spanDesc = "TGH<->KR/KN"
+	end
+
+	local wallS = targetNpc.dLong + (targetNpc.length * 0.5)
+	local egoRearS = -(egoL * 0.5)
+	local rearDelta = egoRearS - wallS
+	local isCleared = (rearDelta >= Config.RearWallClearMargin)
+
+	wallState.active = true
+	wallState.model = targetNpc.model
+	wallState.zone = zone
+	wallState.wallS = wallS
+	wallState.wallLeft = wallLeft
+	wallState.wallRight = wallRight
+	wallState.groundY = gY
+	wallState.rearDelta = rearDelta
+	wallState.cleared = isCleared
+
+	if isCleared then
+		wallState.mode = "CLEARED"
+		wallState.clearedFlashUntil = now + 0.40
+		wallState.labelText = string.format("[%s] LEWAT! (+%.1fst)", zone, rearDelta)
+	elseif isActiveBlocker then
+		wallState.mode = "ACTIVE"
+		wallState.labelText = string.format("[%s] DEKAT %.0fst", spanDesc, math.max(0, targetNpc.bumperGap))
+	else
+		wallState.mode = "PREVIEW"
+		wallState.labelText = string.format("[%s] SIAP (%.0fst)", spanDesc, math.max(0, targetNpc.bumperGap))
+	end
+
+	return isCleared
+end
+
+-- RENDER RADAR 360° (20 SINAR + HALO RING 3D + GARIS LASER 2D) & TEMBOK VIRTUAL (60 HZ)
+local function renderSurroundRadarAndWallInstant(egoPos: Vector3, seatFwd: Vector3, egoW: number, egoL: number)
+	local radarSpan = math.max(96, detectedRoadWidth * 1.85)
+	local absSz = radarCanvas.AbsoluteSize
+	local cw = (absSz.X > 20) and absSz.X or 318
+	local ch = (absSz.Y > 20) and absSz.Y or 206
+
+	local egoNX = math.clamp(0.5 + (-roadA0 / radarSpan), 0.08, 0.92)
+	local egoNY = 0.68
+	local egoPX = egoNX * cw
+	local egoPY = egoNY * ch
+
+	-- Geser 2 cincin radar 360° agar selalu mengelilingi posisi mobil Anda!
+	radarRingInner.Position = UDim2.fromScale(egoNX, egoNY)
+	radarRingOuter.Position = UDim2.fromScale(egoNX, egoNY)
+
+	local anyClose360 = (lidarFrontMinDist < 55) or (lidarLeftSideMin < 18) or (lidarRightSideMin < 18) or (lidarRearMin < 22)
+	ringInnerStroke.Color = anyClose360 and Color3.fromRGB(255, 80, 85) or Color3.fromRGB(60, 195, 235)
+
+	-- 1. 20 Sinar Laser Radar 360° (3D + Garis & Titik HUD 2D)
+	for i, beam in ipairs(lidarBeams) do
+		local line3D = lidarLines3D[i]
+		local rRay = radarLidarRays[i]
+		local rDot = radarLidarDots[i]
+
+		local isFront = (beam.sector == "FRONT")
+		local dangerThresh = isFront and 88 or 24
+		local warnThresh = isFront and 155 or 42
+
+		local col: Color3
+		if beam.hitType == "NPC" and beam.surfaceDist < dangerThresh then
+			col = Color3.fromRGB(255, 65, 75) -- Merah = Mobil dekat!
+		elseif beam.hitType == "NPC" and beam.surfaceDist < warnThresh then
+			col = Color3.fromRGB(255, 200, 60) -- Kuning = Mobil terdeteksi
+		elseif beam.hitType == "WALL" then
+			col = Color3.fromRGB(255, 135, 55) -- Oranye = Batas tepi jalan
+		else
+			col = Color3.fromRGB(65, 245, 175) -- Hijau-Cyan = Sektor Bebas!
+		end
+
+		if Config.Visual3D and line3D then
+			local segVec = beam.endPos - beam.edgeStart
+			local segLen = segVec.Magnitude
+			if segLen > 0.8 then
+				local isMainFront = isFront and math.abs(beam.angleDeg) <= 8
+				line3D.Size = Vector3.new(isMainFront and 0.22 or 0.13, isMainFront and 0.15 or 0.09, segLen)
+				line3D.CFrame = CFrame.lookAt((beam.edgeStart + beam.endPos) * 0.5, beam.endPos)
+				line3D.Color = col
+				line3D.Transparency = (beam.hitType == "NPC" and beam.surfaceDist < dangerThresh) and 0.18
+					or (isMainFront and 0.42 or 0.66)
+			else
+				line3D.Transparency = 1
+			end
+		elseif line3D then
+			line3D.Transparency = 1
+		end
+
+		local rx = math.clamp(0.5 + ((beam.endD - roadA0) / radarSpan), 0.02, 0.98)
+		local ry = math.clamp(0.68 - (beam.endS / 250), 0.02, 0.98)
+		local endPX = rx * cw
+		local endPY = ry * ch
+
+		if rRay then
+			local dx = endPX - egoPX
+			local dy = endPY - egoPY
+			local pixLen = math.sqrt(dx * dx + dy * dy)
+			if pixLen > 4 then
+				rRay.Visible = true
+				rRay.Position = UDim2.fromOffset((egoPX + endPX) * 0.5, (egoPY + endPY) * 0.5)
+				rRay.Size = UDim2.fromOffset(pixLen, (beam.hitType == "NPC" and beam.surfaceDist < dangerThresh) and 2 or 1)
+				rRay.Rotation = math.deg(math.atan2(dy, dx))
+				rRay.BackgroundColor3 = col
+				rRay.BackgroundTransparency = (beam.hitType == "NPC" and beam.surfaceDist < dangerThresh) and 0.25 or 0.62
+			else
+				rRay.Visible = false
+			end
+		end
+
+		if rDot then
+			rDot.Visible = true
+			rDot.Position = UDim2.fromScale(rx, ry)
+			rDot.BackgroundColor3 = col
+		end
+	end
+
+	-- 2. Cincin Halo Radar 360° 3D Mengelilingi Bodi Mobil di Jalan
+	if Config.Visual3D then
+		local ringR = math.max(egoW, egoL) * 0.64
+		local stepRad = (math.pi * 2) / RING_SEGMENTS
+		local segArcLen = (2 * math.pi * ringR) / RING_SEGMENTS + 0.25
+		local ringY = nearGroundY + 0.36
+
+		for i = 1, RING_SEGMENTS do
+			local midAng = (i - 0.5) * stepRad
+			local pA = egoPos + rotateVecY(seatFwd, (i - 1) * stepRad) * ringR
+			local pB = egoPos + rotateVecY(seatFwd, i * stepRad) * ringR
+			pA = Vector3.new(pA.X, ringY, pA.Z)
+			pB = Vector3.new(pB.X, ringY, pB.Z)
+
+			-- Cari warna sektor terdekat di cincin ini
+			local degNorm = math.deg(midAng)
+			if degNorm > 180 then
+				degNorm -= 360
+			end
+			local ringCol = Color3.fromRGB(55, 225, 255)
+			for _, b in ipairs(lidarBeams) do
+				local aDiff = math.abs(((b.angleDeg - degNorm + 180) % 360) - 180)
+				if aDiff <= 22 and b.hitType == "NPC" then
+					local dTh = (b.sector == "FRONT") and 75 or 24
+					if b.surfaceDist < dTh then
+						ringCol = Color3.fromRGB(255, 65, 75)
+						break
+					elseif b.surfaceDist < dTh * 1.7 then
+						ringCol = Color3.fromRGB(255, 195, 55)
+					end
+				end
+			end
+
+			local seg = ringSegments3D[i]
+			seg.Size = Vector3.new(0.28, 0.14, segArcLen)
+			seg.CFrame = CFrame.lookAt((pA + pB) * 0.5, pB)
+			seg.Color = ringCol
+			seg.Transparency = 0.38
+		end
+	else
+		for _, seg in ipairs(ringSegments3D) do
+			seg.Transparency = 1
+		end
+	end
+
+	-- 3. Tembok Virtual 3D + Radar Bar
+	if Config.Visual3D and wallState.active then
+		local wallWidth = math.max(5, wallState.wallRight - wallState.wallLeft)
+		local wallMidLat = (wallState.wallLeft + wallState.wallRight) * 0.5
+		local wallWorldPos = egoPos + roadFwd * wallState.wallS + roadRight * wallMidLat
+		wallWorldPos = Vector3.new(wallWorldPos.X, wallState.groundY + 1.85, wallWorldPos.Z)
+
+		local wallCol: Color3
+		if wallState.mode == "CLEARED" then
+			wallCol = Color3.fromRGB(65, 245, 130)
+		elseif wallState.mode == "ACTIVE" then
+			wallCol = Color3.fromRGB(255, 65, 75)
+		else
+			wallCol = Color3.fromRGB(255, 190, 55)
+		end
+
+		npcWall3D.Size = Vector3.new(wallWidth, 3.1, 0.45)
+		npcWall3D.CFrame = CFrame.lookAt(wallWorldPos, wallWorldPos + roadFwd)
+		npcWall3D.Color = wallCol
+		npcWall3D.Transparency = (wallState.mode == "CLEARED") and 0.38 or ((wallState.mode == "ACTIVE") and 0.52 or 0.68)
+
+		npcWallBB.Enabled = true
+		npcWallLbl.Text = "TEMBOK " .. wallState.labelText
+		npcWallLbl.TextColor3 = wallCol
+	else
+		npcWall3D.Transparency = 1
+		npcWallBB.Enabled = false
+	end
+
+	if wallState.active then
+		local wxL = 0.5 + ((wallState.wallLeft - roadA0) / radarSpan)
+		local wxR = 0.5 + ((wallState.wallRight - roadA0) / radarSpan)
+		local wy = 0.68 - (wallState.wallS / 250)
+
+		if wy > 0.03 and wy < 0.96 and wxR > 0.02 and wxL < 0.98 then
+			local clL = math.clamp(wxL, 0.03, 0.97)
+			local clR = math.clamp(wxR, 0.03, 0.97)
+			radarWallBar.Visible = true
+			radarWallBar.Position = UDim2.fromScale(clL, wy)
+			radarWallBar.Size = UDim2.new(math.max(0.04, clR - clL), 0, 0, 4)
+			if wallState.mode == "CLEARED" then
+				radarWallBar.BackgroundColor3 = Color3.fromRGB(70, 245, 130)
+			elseif wallState.mode == "ACTIVE" then
+				radarWallBar.BackgroundColor3 = Color3.fromRGB(255, 70, 75)
+			else
+				radarWallBar.BackgroundColor3 = Color3.fromRGB(255, 195, 55)
+			end
+		else
+			radarWallBar.Visible = false
+		end
+	else
+		radarWallBar.Visible = false
+	end
+end
+
+-- PENCARI BLOCKER STRICT NEAREST-FIRST (DIJAMIN TIDAK PERNAH MELOMPATI MOBIL TERDEKAT!)
+local function isPoliceTracked(tr: TrackedVehicle): boolean
+	return isPoliceVehicle(tr.model) or string.find(string.upper(tr.label), "POLICE", 1, true) ~= nil
+end
+
+local function isPoliceBehindEgo(tr: TrackedVehicle): boolean
+	-- Negative dLong means the police vehicle is behind our car.
+	return isPoliceTracked(tr) and tr.dLong < -2.0
+end
+
+local function findStrictNearestBlocker(
+	egoW: number,
+	egoL: number,
+	actionZoneDist: number,
+	passMargin: number
+): TrackedVehicle?
+	local bestBlocker: TrackedVehicle? = nil
+	local bestGap = 1e6
+
+	for _, tr in ipairs(activeTargets) do
+		-- Polisi yang sudah berada di belakang tidak boleh memicu tembok virtual
+		-- atau mengambil alih target pengereman/menyalip di depan.
+		if not isPoliceBehindEgo(tr) and not tr.isOncoming and not isNpcClearedByWall(tr, egoL) and tr.bumperGap <= actionZoneDist then
+			local sCheck = math.max(0, tr.dLong)
+			local lC, rC = sampleCarriagewayAt(sCheck)
+			local blockHalfW = (egoW * 0.5) + (tr.width * 0.5) + (passMargin * 0.56)
+			local inMyCurvedLane = (math.abs(tr.latFromMyLane) < blockHalfW)
+			local hitByFrontLidar = (tr.model == lidarFrontHitModel and lidarFrontMinDist <= actionZoneDist)
+			-- Lurus di depan moncong (jarak dekat), walau estimasi tepi jalan meleset
+			local straightAhead = tr.bumperGap > -4 and tr.ttc < 0.9 and math.abs(tr.dLat) < blockHalfW
+			-- NPC yang sedang pindah masuk ke lajur kita
+			local cuttingIn = tr.ttc < 2.5 and math.abs(tr.latFromMyLane + tr.vLat * math.min(tr.ttc, 1.5)) < blockHalfW
+			local onRoad = tr.dLat >= (lC - 2.5) and tr.dLat <= (rC + 2.5)
+
+			if (straightAhead or hitByFrontLidar or (onRoad and (inMyCurvedLane or cuttingIn))) and tr.bumperGap < bestGap then
+				bestGap = tr.bumperGap
+				bestBlocker = tr
+			end
+		end
+	end
+
+	return bestBlocker
+end
+
+local function findEarlyPreviewNpc(egoW: number, egoL: number): TrackedVehicle?
+	local bestInLane: TrackedVehicle? = nil
+	local bestAny: TrackedVehicle? = nil
+
+	for _, tr in ipairs(activeTargets) do
+		-- Jangan tampilkan virtual wall di depan polisi yang sedang mengejar dari belakang.
+		if not isPoliceBehindEgo(tr) and not tr.isOncoming and not isNpcClearedByWall(tr, egoL) and tr.bumperGap <= Config.WallPreviewMaxDist then
+			local lC, rC = sampleCarriagewayAt(math.max(0, tr.dLong))
+			if tr.dLat >= (lC - 2.5) and tr.dLat <= (rC + 2.5) then
+				if not bestAny then
+					bestAny = tr
+				end
+				if math.abs(tr.latFromMyLane) < (egoW * 0.5 + tr.width * 0.5 + 3.2) then
+					bestInLane = tr
+					break
+				end
+			end
+		end
+	end
+	return bestInLane or bestAny
+end
+
+-- Mobil yang nempel tepat di belakang: tidak bisa ditabrak dengan maju/belok, jadi abaikan
+function Flash.isTailing(tr, egoW: number, egoL: number): boolean
+	return tr.dLong < -egoL * 0.35 and math.abs(tr.dLat) < (egoW + tr.width) * 0.5 + 0.5
+end
+
+local function isCutPathSafe(
+	candFrac: number,
+	egoSpeed: number,
+	egoW: number,
+	egoL: number,
+	passMargin: number,
+	ignoreModel: Model?
+): (boolean, number)
+	local cutDist = math.clamp(egoSpeed * 0.62, 48, 180)
+	local horizon = math.clamp(egoSpeed * 2.05, 220, 430)
+	local egoFrac = getCurrentEgoFrac()
+	local minClearDist = horizon
+
+	for _, tr in ipairs(activeTargets) do
+		if tr.model ~= ignoreModel and not Flash.isTailing(tr, egoW, egoL) and not isNpcClearedByWall(tr, egoL) and tr.dLong < horizon then
+			local sCheck = math.max(0, tr.dLong)
+			local u = math.clamp(sCheck / cutDist, 0, 1)
+			local egoFracAtS = egoFrac + (candFrac - egoFrac) * quintic(u)
+			local egoXAtS = sampleLaneX(egoFracAtS, sCheck, egoW)
+
+			local vRel = math.max(15, egoSpeed - tr.vLong)
+			local tReach = math.clamp(sCheck / vRel, 0, 2.65)
+			local police = isPoliceTracked(tr)
+			-- NPC biasa cenderung lurus; polisi aktif menyilang untuk memotong jalur.
+			-- Prediksi lateral polisi memakai horizon lebih panjang.
+			local lateralPrediction = police and 1.30 or 0.82
+			local predNpcLat = tr.dLat + tr.vLat * (tReach * lateralPrediction)
+
+			local extraP = tr.isPlayer and 1.2 or 0
+			local policeMargin = police and 2.8 or 0
+			local oncomingMargin = tr.isOncoming and 5.0 or 0
+			local halfW = (egoW * 0.5) + (tr.width * 0.5) + (passMargin * 0.48) + extraP + policeMargin + oncomingMargin
+
+			if tr.dLong > -(egoL * 0.85) and tr.dLong < (egoL * 0.90) then
+				local targetXNow = sampleLaneX(candFrac, 18, egoW)
+				local crossesSide = (targetXNow < -2 and tr.dLat < 0 and tr.dLat > targetXNow - halfW)
+					or (targetXNow > 2 and tr.dLat > 0 and tr.dLat < targetXNow + halfW)
+				if crossesSide and math.abs(tr.dLat) < (egoW + tr.width * 0.5 + 3.2) then
+					return false, 0
+				end
+			end
+
+			if math.abs(predNpcLat - egoXAtS) < halfW then
+				local gap = math.max(0, tr.bumperGap)
+				if gap < minClearDist then
+					minClearDist = gap
+				end
+			end
+		end
+	end
+
+	return (minClearDist >= math.max(38, egoSpeed * 0.20)), minClearDist
+end
+
+local function measureDownstreamClearance(
+	candXAtStart: number,
+	startDist: number,
+	horizonEnd: number,
+	egoW: number,
+	passMargin: number,
+	ignoreModel: Model?
+): number
+	local clear = horizonEnd - startDist
+	for _, tr in ipairs(activeTargets) do
+		if tr.model ~= ignoreModel and tr.dLong > (startDist - 8) and tr.dLong < horizonEnd then
+			local police = isPoliceTracked(tr)
+			local tPredict = math.clamp((tr.dLong - startDist) / 95, 0, 1.25)
+			local predictedLat = tr.dLat + tr.vLat * tPredict * (police and 0.95 or 0.45)
+			local halfW = (egoW * 0.5) + (tr.width * 0.5) + (passMargin * 0.55) + (police and 2.5 or 0)
+			if math.abs(predictedLat - candXAtStart) < halfW then
+				local gap = math.max(0, tr.dLong - startDist - (tr.length * 0.5))
+				if gap < clear then
+					clear = gap
+				end
+			end
+		end
+	end
+	return clear
+end
+
+local function computeNextStepAdvisor(
+	fromFrac: number,
+	startDist: number,
+	horizonLen: number,
+	egoW: number,
+	ignoreModel: Model?
+): (number, string, string)
+	local preset = StylePresets[Config.DrivingStyle]
+	local endDist = startDist + horizonLen
+	local bestFrac = fromFrac
+	local bestScore = -1e6
+	local anyFeasible = false
+
+	for _, candFrac in ipairs(Config.LaneFractions) do
+		local xMid = sampleLaneX(candFrac, startDist + horizonLen * 0.35, egoW)
+		local clear = measureDownstreamClearance(xMid, startDist, endDist, egoW, preset.PassMargin, ignoreModel)
+		local feasible = (clear >= 28)
+
+		if feasible then
+			anyFeasible = true
+		end
+
+		local score = clear
+		if feasible then
+			score += 90
+		else
+			score -= 120
+		end
+		score -= math.abs(candFrac - fromFrac) * 38
+		score -= math.abs(candFrac - 0.50) * 5
+
+		if score > bestScore then
+			bestScore = score
+			bestFrac = candFrac
+		end
+	end
+
+	if not anyFeasible then
+		return fromFrac, "REM (DEPAN PENUH)", "BLOCKED"
+	end
+
+	local df = bestFrac - fromFrac
+	if math.abs(df) < 0.14 then
+		if bestFrac < 0.34 then
+			return bestFrac, "LURUS KIRI", "CLEAR"
+		elseif bestFrac > 0.66 then
+			return bestFrac, "LURUS KANAN", "CLEAR"
+		else
+			return bestFrac, "LURUS TENGAH", "CLEAR"
+		end
+	elseif df < 0 then
+		return bestFrac, "POTONG KIRI", "SWITCH"
+	else
+		return bestFrac, "POTONG KANAN", "SWITCH"
+	end
+end
+
+local function planSideBySideFarm(
+	egoForwardSpeed: number,
+	egoW: number,
+	egoL: number,
+	manualSteer: number
+): (number, number, string)
+	-- Mode farming samping: pilih NPC searah, lalu sejajarkan mobil di sisi kiri/kanannya.
+	-- Gap samping dijaga berdasarkan bounding box, bukan jarak titik pusat saja.
+	local best: TrackedVehicle? = nil
+	local bestScore = math.huge
+	for _, tr in ipairs(activeTargets) do
+		if tr.model.Parent and not tr.isPlayer and not tr.isOncoming and not isPoliceTracked(tr)
+			and tr.dLong > -28 and tr.dLong < 180 and math.abs(tr.vLong) > 8 then
+			local speedDiff = math.abs(egoForwardSpeed - tr.vLong)
+			local score = math.abs(tr.dLong) + speedDiff * 0.18 + math.abs(tr.dLat) * 0.08
+			if score < bestScore then
+				bestScore = score
+				best = tr
+			end
+		end
+	end
+
+	if not best then
+		sideFarmTargetModel = nil
+		sideFarmSide = 0
+		speedTargetOverride = nil
+		primaryIsCutting = false
+		primaryIsBlocked = false
+		primaryTargetFrac = getCurrentEgoFrac()
+		nextAdvisorFrac = primaryTargetFrac
+		return primaryTargetFrac, 1.0, "SIDE FARM: CARI NPC / GAS POLL"
+	end
+
+	local npc = best
+	if sideFarmTargetModel ~= npc.model then
+		sideFarmTargetModel = npc.model
+		sideFarmSide = 0
+	end
+
+	local roadL, roadR = sampleCarriagewayAt(math.max(0, npc.dLong))
+	local roadPad = egoW * 0.5 + 1.15
+	local safeGap = (egoW * 0.5) + (npc.width * 0.5) + 2.6
+	local leftX = npc.dLat - safeGap
+	local rightX = npc.dLat + safeGap
+	local leftFits = leftX >= roadL + roadPad
+	local rightFits = rightX <= roadR - roadPad
+
+	-- Periksa kendaraan lain di koridor samping yang akan ditempati.
+	local function sideIsClear(candidateX: number): boolean
+		for _, other in ipairs(activeTargets) do
+			if other.model ~= npc.model and not other.isOncoming then
+				local longOverlap = math.abs(other.dLong - npc.dLong) < ((other.length + npc.length) * 0.5 + 5.0)
+				local lateralOverlap = math.abs(other.dLat - candidateX) < ((other.width + egoW) * 0.5 + 1.8)
+				if longOverlap and lateralOverlap then
+					return false
+				end
+			end
+		end
+		return true
+	end
+	leftFits = leftFits and sideIsClear(leftX)
+	rightFits = rightFits and sideIsClear(rightX)
+
+	local side = sideFarmSide
+	if side == -1 and not leftFits then side = 0 end
+	if side == 1 and not rightFits then side = 0 end
+	if side == 0 then
+		if leftFits and rightFits then
+			local leftCost = math.abs(leftX) + math.max(0, 35 - npc.dLong) * 0.05
+			local rightCost = math.abs(rightX) + math.max(0, 35 - npc.dLong) * 0.05
+			side = (leftCost < rightCost) and -1 or 1
+		elseif leftFits then
+			side = -1
+		elseif rightFits then
+			side = 1
+		else
+			speedTargetOverride = nil
+			primaryIsCutting = false
+			primaryIsBlocked = true
+			primaryTargetFrac = getCurrentEgoFrac()
+			return primaryTargetFrac, 1.0, "SIDE FARM: SISI PENUH / GAS POLL"
+		end
+	end
+	sideFarmSide = side
+
+	local desiredX = (side == -1) and leftX or rightX
+	desiredX = math.clamp(desiredX, roadL + roadPad, roadR - roadPad)
+	local targetDist = math.clamp(npc.dLong, 24, 92)
+	local candidateFrac = worldXToFrac(desiredX, targetDist, egoW)
+	local pathSafe = isCutPathSafe(candidateFrac, egoForwardSpeed, egoW, egoL, 3.0, npc.model)
+	if not pathSafe then
+		speedTargetOverride = getConfiguredTargetSpeed()
+		primaryIsCutting = false
+		primaryIsBlocked = true
+		return getCurrentEgoFrac(), 1.0, "SIDE FARM: JALUR BELUM AMAN / GAS POLL"
+	end
+	primaryTargetFrac = candidateFrac
+	committedTargetFrac = primaryTargetFrac
+	nextAdvisorFrac = primaryTargetFrac
+	primaryIsCutting = true
+	primaryIsBlocked = false
+	primaryBlockerDist = math.max(0, npc.dLong)
+
+	-- Farm tetap full-throttle saat mendekat maupun sejajar.
+	-- Jangan samakan speed dengan NPC: itu membuat throttle nol dan mobil melambat.
+	-- Target kecepatan memakai batas konfigurasi agar akselerasi tetap halus tanpa pulse gas/rem.
+	local configuredMax = getConfiguredTargetSpeed()
+	local longitudinalGap = math.abs(npc.dLong)
+	local approachPhase = longitudinalGap > 34
+	speedTargetOverride = configuredMax
+	local throttle = 1.0
+
+	local sideName = (side == -1) and "KIRI" or "KANAN"
+	local phaseLabel = approachPhase and "APPROACH FULL GAS" or "SIDE-BY-SIDE FULL GAS"
+	return primaryTargetFrac, throttle, string.format("SIDE FARM: %s %s | GAP %.1fst", phaseLabel, sideName, safeGap)
+end
+
+local function planNoHesiLidarCutUp(
+	seatFwd: Vector3,
+	egoForwardSpeed: number,
+	egoW: number,
+	egoL: number,
+	manualSteer: number
+): (number, number, string)
+	if Config.Mode == "SIDE_FARM" then
+		return planSideBySideFarm(egoForwardSpeed, egoW, egoL, manualSteer)
+	end
+	speedTargetOverride = nil
+	local preset = StylePresets[Config.DrivingStyle]
+	local now = os.clock()
+	local evalSpeed = math.max(egoForwardSpeed, 35)
+	local egoFrac = getCurrentEgoFrac()
+	local actionZoneDist = math.clamp(evalSpeed * preset.ActionZoneTime, preset.ActionZoneMin, preset.ActionZoneMax)
+
+	-- 1. Kepadatan Tol di 3 Lajur Utama
+	local carsSameWay = 0
+	local sZone = math.clamp(evalSpeed * 2.25, 140, 420)
+	local lMid, rMid = sampleCarriagewayAt(45)
+	local roadW = math.clamp(rMid - lMid, 20, Config.MaxCarriagewayWidth)
+	for _, tr in ipairs(activeTargets) do
+		if not tr.isOncoming and tr.dLong > -5 and tr.dLong < sZone then
+			local lC, rC = sampleCarriagewayAt(math.max(0, tr.dLong))
+			if tr.dLat >= (lC - 2.5) and tr.dLat <= (rC + 2.5) then
+				carsSameWay += 1
+			end
+		end
+	end
+	trafficDensity = math.clamp(carsSameWay / math.max(3, (roadW / 12.0) * (sZone / 42)), 0, 1)
+
+	-- 2. Cari STRICT NEAREST BLOCKER terlebih dahulu (ANTI LOMPAT MOBIL!)
+	local strictNearest = findStrictNearestBlocker(egoW, egoL, actionZoneDist, preset.PassMargin)
+
+	-- 3. Evaluasi NPC yang sedang di-lock + AUTO-PREEMPT jika ada mobil yang LEBIH DEKAT!
+	local blocker: TrackedVehicle? = nil
+	if lockedBlockerModel and lockedBlockerModel.Parent then
+		for _, tr in ipairs(activeTargets) do
+			if tr.model == lockedBlockerModel then
+				if isPoliceBehindEgo(tr) then
+					updateVirtualClearanceWall(nil, egoL, false)
+					lockedBlockerModel = nil
+					lockedPassSide = 0
+					commitLockUntil = 0
+				elseif not isNpcClearedByWall(tr, egoL) and tr.bumperGap < (actionZoneDist + 55) then
+					blocker = tr
+				else
+					-- SUDAH LEWAT TEMBOK! Lepas kunci!
+					updateVirtualClearanceWall(tr, egoL, true)
+					lockedBlockerModel = nil
+					lockedPassSide = 0
+					commitLockUntil = 0
+				end
+				break
+			end
+		end
+	end
+
+	-- PREEMPT KUNCI: Jika strictNearest secara fisik LEBIH DEKAT dari blocker lama -> langsung ganti ke yang terdekat!
+	if strictNearest and blocker and strictNearest.model ~= blocker.model then
+		if strictNearest.bumperGap < (blocker.bumperGap - 2.0) then
+			blocker = strictNearest
+			lockedBlockerModel = nil
+			lockedPassSide = 0
+			commitLockUntil = 0
+		end
+	elseif not blocker and strictNearest then
+		blocker = strictNearest
+	end
+
+	-- 4. Manual Override Friendly (A/D)
+	if manualSteer ~= 0 then
+		updateVirtualClearanceWall(blocker or findEarlyPreviewNpc(egoW, egoL), egoL, blocker ~= nil)
+		lockedBlockerModel = nil
+		lockedPassSide = 0
+		commitLockUntil = 0
+		committedTargetFrac = egoFrac
+		primaryIsCutting = false
+		primaryIsBlocked = false
+		primaryTargetFrac = egoFrac
+		centerGapText = "MANUAL"
+
+		local nFrac, nTxt, nState = computeNextStepAdvisor(egoFrac, 30, 130, egoW, nil)
+		nextAdvisorFrac = nFrac
+		nextAdvisorText = nTxt
+		nextAdvisorState = nState
+		return egoFrac, 1.0, (manualSteer < 0) and "MANUAL KIRI -> NEXT" or "MANUAL KANAN -> NEXT"
+	end
+
+	-- 5. Start pelan -> akselerasi penuh dulu
+	if egoForwardSpeed < Config.MinSteerSpeed then
+		updateVirtualClearanceWall(findEarlyPreviewNpc(egoW, egoL), egoL, false)
+		primaryIsCutting = false
+		primaryIsBlocked = false
+		primaryTargetFrac = egoFrac
+		committedTargetFrac = egoFrac
+		centerGapText = "-"
+		local nFrac, nTxt, nState = computeNextStepAdvisor(egoFrac, 22, 130, egoW, nil)
+		nextAdvisorFrac = nFrac
+		nextAdvisorText = nTxt
+		nextAdvisorState = nState
+		return egoFrac, 1.0, "AKSELERASI FULL"
+	end
+
+	-- 6. Belum ada blocker -> Pre-Emptive No-Hesi Lane Threading
+	if not blocker then
+		local previewNpc = findEarlyPreviewNpc(egoW, egoL)
+		if previewNpc then
+			local inMyLane = math.abs(previewNpc.latFromMyLane) < ((egoW * 0.5) + (previewNpc.width * 0.5) + 1.5)
+			updateVirtualClearanceWall(previewNpc, egoL, inMyLane)
+		else
+			updateVirtualClearanceWall(nil, egoL, false)
+		end
+
+		primaryIsBlocked = false
+		primaryBlockerDist = 0
+		centerGapText = "BEBAS"
+
+		local bestSlotFrac = egoFrac
+		local bestSlotScore = -1e6
+		for _, candFrac in ipairs(Config.LaneFractions) do
+			local safe, runway = isCutPathSafe(candFrac, evalSpeed, egoW, egoL, preset.PassMargin, nil)
+			if safe then
+				local targetLat55 = sampleLaneX(candFrac, 55, egoW)
+				local lidarSupp = getLidarSupportForTarget(targetLat55, 55, seatFwd)
+				local score = runway * 0.85 + lidarSupp * 0.65
+				if math.abs(candFrac - committedTargetFrac) < 0.12 then
+					score += preset.CommitBonus
+				end
+				-- Hindari pindah jalur yang tidak perlu saat padat; kandidat tetap wajib lolos cek keselamatan.
+					score -= math.abs(candFrac - egoFrac) * (28 + trafficDensity * 24)
+				if score > bestSlotScore then
+					bestSlotScore = score
+					bestSlotFrac = candFrac
+				end
+			end
+		end
+
+		local _, curRunway = isCutPathSafe(egoFrac, evalSpeed, egoW, egoL, preset.PassMargin, nil)
+		if curRunway >= 165 then
+			bestSlotFrac = egoFrac
+		end
+
+		if now >= commitLockUntil or math.abs(bestSlotFrac - committedTargetFrac) > 0.24 then
+			committedTargetFrac = bestSlotFrac
+			commitLockUntil = now + (0.45 + trafficDensity * 0.30)
+		end
+
+		primaryTargetFrac = committedTargetFrac
+		primaryIsCutting = (math.abs(primaryTargetFrac - egoFrac) > 0.13)
+
+		local nFrac, nTxt, nState = computeNextStepAdvisor(primaryTargetFrac, 36, 150, egoW, nil)
+		nextAdvisorFrac = nFrac
+		nextAdvisorText = nTxt
+		nextAdvisorState = nState
+
+		local decision: string
+		if primaryIsCutting then
+			decision = (primaryTargetFrac < egoFrac) and "NO-HESI GESER KIRI" or "NO-HESI GESER KANAN"
+		elseif math.abs(roadCurvature) > 0.0020 then
+			decision = (roadCurvature > 0) and "TIKUNGAN KANAN (GAS)" or "TIKUNGAN KIRI (GAS)"
+		else
+			decision = "FULL GAS LURUS"
+		end
+
+		local throttle = (egoForwardSpeed >= getConfiguredTargetSpeed()) and 0.0 or 1.0
+		return primaryTargetFrac, throttle, decision
+	end
+
+	-- 7. ADA BLOCKER TERDEKAT -> UPDATE TEMBOK & ANALISA CELAH + BLINDSPOT 360°!
+	updateVirtualClearanceWall(blocker, egoL, true)
+	primaryBlockerDist = math.max(0, blocker.bumperGap)
+	local roadL, roadR = sampleCarriagewayAt(math.max(0, blocker.dLong))
+	local zone = blocker.laneZone
+
+	local leftOuter = roadL
+	local rightOuter = roadR
+	local npcL = blocker.dLat - (blocker.width * 0.5)
+	local npcR = blocker.dLat + (blocker.width * 0.5)
+
+	local overlapMin = blocker.dLong - (egoL + 8)
+	local overlapMax = blocker.dLong + (egoL + 16)
+
+	for _, other in ipairs(activeTargets) do
+		if other.model ~= blocker.model and not other.isOncoming then
+			if other.dLong >= overlapMin and other.dLong <= overlapMax then
+				if other.dLat < blocker.dLat then
+					leftOuter = math.max(leftOuter, other.dLat + other.width * 0.5)
+				else
+					rightOuter = math.min(rightOuter, other.dLat - other.width * 0.5)
+				end
+			end
+		end
+	end
+
+	local openLeft = math.max(0, npcL - leftOuter)
+	local openRight = math.max(0, rightOuter - npcR)
+	centerGapText = string.format("%.1f | %.1f st", openLeft, openRight)
+
+	local extraPlayerM = blocker.isPlayer and preset.PlayerExtraMargin or 0
+	local needWidth = egoW + preset.PassMargin + extraPlayerM
+
+	-- Pengaman Blindspot 360°: gabungan radar samping LiDAR + tracker posisi samping
+	local sideLeftBusy = (lidarLeftSideMin < 8.5)
+	local sideRightBusy = (lidarRightSideMin < 8.5)
+	for _, other in ipairs(activeTargets) do
+		if other.model ~= blocker.model and not other.isOncoming then
+			if other.dLong > -(egoL * 0.85) and other.dLong < (egoL * 0.90) then
+				if other.dLat < -1.5 and math.abs(other.dLat) < (egoW + other.width * 0.5 + 2.6) then
+					sideLeftBusy = true
+				elseif other.dLat > 1.5 and math.abs(other.dLat) < (egoW + other.width * 0.5 + 2.6) then
+					sideRightBusy = true
+				end
+			end
+		end
+	end
+
+	local canLeft = (openLeft >= needWidth) and not sideLeftBusy
+	local canRight = (openRight >= needWidth) and not sideRightBusy
+
+	if isPoliceTracked(blocker) then
+		-- Jangan pilih celah yang kemungkinan akan ditutup polisi saat kita tiba.
+		local closingSpeed = math.max(18, egoForwardSpeed - blocker.vLong)
+		local interceptTime = math.clamp(math.max(0, blocker.bumperGap) / closingSpeed, 0.12, 1.10)
+		local policeFutureLat = blocker.dLat + blocker.vLat * interceptTime
+		local policeClearance = (egoW * 0.5) + (blocker.width * 0.5) + preset.PassMargin + 2.5
+		local leftPassCenter = (leftOuter + npcL) * 0.5
+		local rightPassCenter = (npcR + rightOuter) * 0.5
+
+		if math.abs(leftPassCenter - policeFutureLat) < policeClearance then
+			canLeft = false
+		end
+		if math.abs(rightPassCenter - policeFutureLat) < policeClearance then
+			canRight = false
+		end
+	end
+
+	local chosenSide = 0
+	if lockedBlockerModel == blocker.model and lockedPassSide ~= 0 then
+		if blocker.bumperGap <= 20 then
+			-- Kunci sisi lama tidak boleh memaksa masuk ke arah polisi yang sedang memotong.
+			if not isPoliceTracked(blocker)
+				or (lockedPassSide == -1 and canLeft)
+				or (lockedPassSide == 1 and canRight) then
+				chosenSide = lockedPassSide
+			end
+		elseif (lockedPassSide == -1 and canLeft) or (lockedPassSide == 1 and canRight) then
+			chosenSide = lockedPassSide
+		end
+	end
+
+	if chosenSide == 0 then
+		if canLeft and not canRight then
+			chosenSide = -1
+		elseif canRight and not canLeft then
+			chosenSide = 1
+		elseif canLeft and canRight then
+			local targetLeftX = (leftOuter + npcL) * 0.5
+			local targetRightX = (npcR + rightOuter) * 0.5
+			local farStart = math.max(0, blocker.dLong) + 8
+			local farEnd = farStart + 170
+
+			local leftFar = measureDownstreamClearance(targetLeftX, farStart, farEnd, egoW, preset.PassMargin, blocker.model)
+			local rightFar = measureDownstreamClearance(targetRightX, farStart, farEnd, egoW, preset.PassMargin, blocker.model)
+			local lidarL = getLidarSupportForTarget(targetLeftX, math.max(25, blocker.dLong), seatFwd)
+			local lidarR = getLidarSupportForTarget(targetRightX, math.max(25, blocker.dLong), seatFwd)
+
+			local scoreL = leftFar * 1.0 + lidarL * 0.75 + openLeft * 2.5 + ((Config.TieSide == -1) and 6 or 0)
+			local scoreR = rightFar * 1.0 + lidarR * 0.75 + openRight * 2.5 + ((Config.TieSide == 1) and 6 or 0)
+
+			if isPoliceTracked(blocker) then
+				-- Polisi sering sengaja membelok untuk menutup sisi yang kita pilih.
+				-- Proyeksikan gerak lateralnya, lalu beri penalti pada sisi yang sedang dituju.
+				local closingSpeed = math.max(18, egoForwardSpeed - blocker.vLong)
+				local interceptTime = math.clamp(math.max(0, blocker.bumperGap) / closingSpeed, 0.12, 1.10)
+				local policeFutureLat = blocker.dLat + blocker.vLat * interceptTime
+				local policeDrift = blocker.vLat
+				local leftPassX = (leftOuter + npcL) * 0.5
+				local rightPassX = (npcR + rightOuter) * 0.5
+				local leftFutureGap = math.abs(leftPassX - policeFutureLat)
+				local rightFutureGap = math.abs(rightPassX - policeFutureLat)
+				local interceptPenaltyL = math.max(0, 13 - leftFutureGap) * 8
+				local interceptPenaltyR = math.max(0, 13 - rightFutureGap) * 8
+
+				-- Bila jaraknya mirip, hindari sisi yang sedang diserong polisi.
+				if policeDrift < -1.0 then
+					interceptPenaltyL += 45
+				elseif policeDrift > 1.0 then
+					interceptPenaltyR += 45
+				end
+				scoreL -= interceptPenaltyL
+				scoreR -= interceptPenaltyR
+			end
+
+			if math.abs(scoreR - scoreL) < 4 then
+				-- Seimbang: pilih sisi yang geraknya paling pendek dari posisi sekarang
+				local mid = blocker.dLat
+				chosenSide = (mid > 0) and -1 or 1
+			else
+				chosenSide = (scoreR > scoreL) and 1 or -1
+			end
+		end
+	end
+
+	if chosenSide == 0 then
+		lockedBlockerModel = nil
+		lockedPassSide = 0
+		primaryIsCutting = false
+		primaryIsBlocked = true
+		primaryTargetFrac = egoFrac
+		nextAdvisorFrac = egoFrac
+		nextAdvisorText = "3 LAJUR PENUH!"
+		nextAdvisorState = "BLOCKED"
+		local closing = math.max(0, egoForwardSpeed - blocker.vLong)
+		local needDist = (closing * closing) / 1800 + 18
+		if blocker.bumperGap > needDist * 1.5 then
+			return egoFrac, 1.0, "PADAT: GAS SAMBIL CARI CELAH"
+		end
+		Flash.brakeFloor = math.max(40, blocker.vLong - ((blocker.bumperGap < 6) and 15 or 3))
+		return egoFrac, -1.0, "TERBLOKIR (REM, IKUTI NPC)"
+	end
+
+	lockedBlockerModel = blocker.model
+	lockedPassSide = chosenSide
+	primaryIsBlocked = false
+	primaryIsCutting = true
+
+	local wallPad = (egoW * 0.5) + 0.85
+	local minLateralSafe = (egoW * 0.5) + (blocker.width * 0.5) + (preset.PassMargin * 0.5) + (extraPlayerM * 0.5)
+	local passX: number
+	if chosenSide == -1 then
+		local gapCenter = (leftOuter + npcL) * 0.5
+		passX = math.clamp(math.min(gapCenter, blocker.dLat - minLateralSafe), roadL + wallPad, roadR - wallPad)
+	else
+		local gapCenter = (npcR + rightOuter) * 0.5
+		passX = math.clamp(math.max(gapCenter, blocker.dLat + minLateralSafe), roadL + wallPad, roadR - wallPad)
+	end
+
+	primaryTargetFrac = worldXToFrac(passX, math.max(0, blocker.dLong), egoW)
+	committedTargetFrac = primaryTargetFrac
+	commitLockUntil = now + 0.55
+
+	local afterStart = math.max(18, wallState.wallS + egoL * 0.5 + 8)
+	local nFrac, nTxt, nState = computeNextStepAdvisor(primaryTargetFrac, afterStart, 145, egoW, blocker.model)
+	nextAdvisorFrac = nFrac
+	nextAdvisorText = nTxt
+	nextAdvisorState = nState
+
+	local sideLabel = (chosenSide == -1) and "KIRI" or "KANAN"
+	local decision = (blocker.bumperGap <= 6)
+			and string.format("HOLD %s (GAS POLL!)", sideLabel)
+		or string.format("NO-HESI %s! [%s]", sideLabel, zone)
+
+	local throttle = (egoForwardSpeed >= getConfiguredTargetSpeed()) and 0.0 or 1.0
+	if not preset.NoHesiFullGas then
+		if blocker.ttc < (preset.BrakeTTC * 0.65) and math.abs(passX) > (egoW * 0.8) and blocker.bumperGap > 0 and blocker.bumperGap < 22 then
+			throttle = -0.30
+		end
+	end
+
+	return primaryTargetFrac, throttle, decision
+end
+
+-- ========================================================================
+-- 15. KENDALI NO-HESI ZERO-SLOWDOWN (FULL PLANAR SPEED PRESERVATION!)
+-- ========================================================================
+local function syncAC6HudValues(throttle: number, steerNorm: number)
+	local acGui = playerGui:FindFirstChild("A-Chassis Interface")
+	if not acGui then
+		return
+	end
+	local vals = acGui:FindFirstChild("Values")
+	if not vals then
+		return
+	end
+	local vT = vals:FindFirstChild("Throttle")
+	local vB = vals:FindFirstChild("Brake")
+	local vS = vals:FindFirstChild("Steer")
+	if vT and vT:IsA("NumberValue") then
+		vT.Value = math.max(0, throttle)
+	end
+	if vB and vB:IsA("NumberValue") then
+		vB.Value = math.max(0, -throttle)
+	end
+	if vS and vS:IsA("NumberValue") then
+		vS.Value = steerNorm
+	end
+end
+
+-- Jalur lolos di titik beton, diambil dari rekaman titik player (Y diabaikan)
+local function P(x: number, z: number): Vector3
+	return Vector3.new(x, 0, z)
+end
+Flash.zones = {
+	{ name = "FINISH", pts = { P(-3511, 1605), P(-3517, 1556), P(-3524, 1508), P(-3527, 1457), P(-3527, 1411), P(-3530, 1382), P(-3532, 1357), P(-3535, 1331), P(-3536, 1298), P(-3536, 1262), P(-3536, 1223), P(-3536, 1179), P(-3536, 1127), P(-3536, 1077), P(-3536, 1025), P(-3536, 965), P(-3536.5, 903), P(-3537, 821), P(-3537, 721), P(-3538.4, 664), P(-3540.5, 599), P(-3541.6, 531), P(-3541, 463), P(-3540, 322), P(-3537.5, 178), P(-3538, -53), P(-3538, -216), P(-3539, -301), P(-3552, -390), P(-3549, -477), P(-3531, -559), P(-3532, -636), P(-3532, -715), P(-3534, -800), P(-3537, -876), P(-3539.5, -960), P(-3542, -1051), P(-3546.7, -1223), P(-3550, -1399), P(-3550, -1563), P(-3542, -1648), P(-3534, -1710), P(-3526, -1774), P(-3519, -1831), P(-3512.6, -1882), P(-3507, -1926), P(-3502, -1964), P(-3498, -1995) } },
+	{ name = "BETON 2", pts = { P(-20397, -6250), P(-20405, -6100), P(-20420, -6010), P(-20422, -5980), P(-20416, -5945), P(-20408, -5880), P(-20406, -5750) } },
+	{ name = "BETON 1", pts = { P(-20960, -7409), P(-20860, -7330), P(-20775, -7225), P(-20757, -7182), P(-20740, -7163), P(-20712, -7112), P(-20660, -7030) } },
+}
+
+-- Mengembalikan arah setir, batas kecepatan, dan nama zona kalau mobil ada di zona beton
+-- HINDARI POLISI/NPC saat di jalur rute: geser ke samping, gas tetap
+Flash.dodgeOffset = 0
+Flash.cutState = nil
+Flash.cutRange = 170 -- jarak mulai mengincar mobil depan (stud)
+Flash.maxBlink = 14 -- lompatan samping terjauh (stud)
+
+-- jarak ke tembok di satu sisi (maks kalau kosong)
+function Flash.wallDist(p: Vector3, dir: Vector3, maxDist: number, params: RaycastParams): number
+	local hit = Workspace:Raycast(p + Vector3.new(0, 1.5, 0), dir * maxDist, params)
+	if hit and math.abs(hit.Normal.Y) < 0.5 then
+		return (Vector3.new(hit.Position.X - p.X, 0, hit.Position.Z - p.Z)).Magnitude
+	end
+	return maxDist
+end
+Flash.dodgeLanes = { 0, -8, 8, -15, 15 } -- jarak geser dari garis rekaman (stud)
+
+function Flash.dodge(root: BasePart, routeDir: Vector3, fwd: Vector3, egoW: number, speed: number): Vector3
+	local pos = root.Position
+	local right = routeDir:Cross(Vector3.yAxis).Unit
+	local range = math.clamp(speed * 1.1, 70, 300)
+	local look = math.clamp(speed * 0.35, 35, 90)
+
+	-- posisi tiap mobil diukur terhadap garis rute
+	local cars = {}
+	for _, tr in ipairs(activeTargets) do
+		if tr.model.Parent then
+			local at = tr.model:GetPivot().Position
+			local ahead = (at - pos):Dot(routeDir)
+			if ahead > -8 and ahead < range then
+				local line = Flash.routeAhead(pos, fwd, math.max(ahead, 1)) or (pos + routeDir * ahead)
+				local police = isPoliceTracked(tr)
+				local drift = tr.vLat * math.clamp(ahead / math.max(speed, 60), 0, 1.2)
+				table.insert(cars, {
+					ahead = ahead,
+					lat = (at - line):Dot(right) + drift,
+					half = (egoW + tr.width) * 0.5 + (police and 4 or 2),
+				})
+			end
+		end
+	end
+
+	local base = Flash.routeAhead(pos, fwd, look) or (pos + routeDir * look)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	local skip: { Instance } = { visualsFolder }
+	if cachedEgoModel then table.insert(skip, cachedEgoModel) end
+	for _, tr in ipairs(activeTargets) do
+		table.insert(skip, tr.model)
+	end
+	params.FilterDescendantsInstances = skip
+
+	local best, bestScore = 0, -math.huge
+	for _, offset in ipairs(Flash.dodgeLanes) do
+		local clear = range
+		for _, car in ipairs(cars) do
+			if math.abs(car.lat - offset) < car.half then
+				clear = math.min(clear, math.max(car.ahead, 0))
+			end
+		end
+		-- utamakan jalur kosong, lalu dekat garis rute, dan jangan sering ganti sisi
+		local score = clear - math.abs(offset) * 0.6 - math.abs(offset - Flash.dodgeOffset) * 0.8
+		if offset ~= 0 then
+			local from = pos + Vector3.new(0, 1.5, 0)
+			local to = Vector3.new(base.X, from.Y, base.Z) + right * (offset + math.sign(offset) * egoW * 0.5)
+			if Workspace:Raycast(from, to - from, params) then
+				score -= 1000 -- ada tembok di sisi itu
+			end
+		end
+		if score > bestScore then
+			best, bestScore = offset, score
+		end
+	end
+
+	Flash.dodgeOffset += math.clamp(best - Flash.dodgeOffset, -1.2, 1.2) -- geser halus tiap frame
+	local mid = Vector3.new(base.X, pos.Y, base.Z)
+	local keep = egoW * 0.5 + 2.5 -- jarak aman badan mobil ke tembok
+	local maxLeft = Flash.wallDist(mid, -right, 30, params) - keep
+	local maxRight = Flash.wallDist(mid, right, 30, params) - keep
+	if -maxLeft <= maxRight then
+		Flash.dodgeOffset = math.clamp(Flash.dodgeOffset, -maxLeft, maxRight)
+	else
+		Flash.dodgeOffset = (maxRight - maxLeft) * 0.5 -- lorong sempit: ambil tengah
+	end
+	if math.abs(Flash.dodgeOffset) < 0.5 then
+		return routeDir
+	end
+	local aim = Vector3.new(base.X, pos.Y, base.Z) + right * Flash.dodgeOffset - pos
+	return aim.Unit
+end
+
+function Flash.routeGuide(pos: Vector3, fwd: Vector3, speed: number): (Vector3?, number?, string?)
+	local here = P(pos.X, pos.Z)
+	for _, zone in ipairs(Flash.zones) do
+		local pts = zone.pts
+		local first = pts[1]
+		local startDir = (pts[2] - first).Unit
+
+		local best, bestSeg, bestT = math.huge, 0, 0
+		for i = 1, #pts - 1 do
+			local ab = pts[i + 1] - pts[i]
+			local t = math.clamp((here - pts[i]):Dot(ab) / ab:Dot(ab), 0, 1)
+			local d = (here - (pts[i] + ab * t)).Magnitude
+			if d < best then
+				best, bestSeg, bestT = d, i, t
+			end
+		end
+
+		local inside = best < 80 and not (bestSeg == #pts - 1 and bestT >= 1)
+		local dir = (pts[bestSeg + 1] - pts[bestSeg]).Unit
+		if inside and fwd:Dot(dir) > 0.5 then
+			-- Titik bidik sekian stud di depan sepanjang jalur
+			local remain = math.clamp(speed * 0.3, 30, 60)
+			local at = pts[bestSeg]:Lerp(pts[bestSeg + 1], bestT)
+			for i = bestSeg + 1, #pts do
+				local step = (pts[i] - at).Magnitude
+				if step >= remain then
+					at = at:Lerp(pts[i], remain / step)
+					break
+				end
+				remain -= step
+				at = pts[i]
+			end
+			if (at - here).Magnitude > 1 then
+				return (at - here).Unit, nil, zone.name
+			end
+		end
+	end
+	return nil, nil, nil
+end
+
+-- ========================================================================
+-- CUT-UP / SWIM: nempel di sudut belakang NPC, blink 1 frame, potong masuk
+-- Mengembalikan arah laju, atau nil (pakai logika lama)
+-- ========================================================================
+function Flash.cutUp(root: BasePart, routeDir: Vector3, fwd: Vector3, egoW: number, egoL: number, speed: number): Vector3?
+	local model = cachedEgoModel
+	if not model then return nil end
+	local pos = root.Position
+	local right = routeDir:Cross(Vector3.yAxis).Unit
+	local line0 = Flash.routeAhead(pos, fwd, 0.01)
+	local egoLat = line0 and (pos - line0):Dot(right) or 0
+
+	-- rel = posisi samping NPC terhadap mobil kita (kanan = positif)
+	local cars: any = {}
+	local skip: { Instance } = { visualsFolder, model }
+	for _, tr in ipairs(activeTargets) do
+		if tr.model.Parent then
+			table.insert(skip, tr.model)
+			local at = tr.model:GetPivot().Position
+			local ahead, rel = tr.dLong, tr.latFromMyLane
+			if line0 then
+				ahead = (at - pos):Dot(routeDir)
+				local line = Flash.routeAhead(pos, fwd, math.max(ahead, 1)) or (line0 + routeDir * ahead)
+				rel = (at - line):Dot(right) - egoLat
+			end
+			table.insert(cars, {
+				model = tr.model, ahead = ahead, rel = rel, w = tr.width, l = tr.length,
+				v = tr.vel:Dot(routeDir), margin = isPoliceTracked(tr) and 2.5 or 0.6,
+			})
+		end
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	params.FilterDescendantsInstances = skip
+
+	-- apakah posisi samping "shift" kosong dari mobil lain dan tembok
+	local function isFree(shift: number, target: any): boolean
+		for _, car in ipairs(cars) do
+			if car.model ~= target.model
+				and car.ahead > -(egoL + car.l) * 0.5 - 2 and car.ahead < egoL + car.l
+				and math.abs(car.rel - shift) < (egoW + car.w) * 0.5 + 0.3 then
+				return false
+			end
+		end
+		if math.abs(shift) < 0.1 then return true end
+		local reach = right * (shift + math.sign(shift) * egoW * 0.5)
+		return Workspace:Raycast(pos + Vector3.new(0, 1.5, 0), reach, params) == nil
+	end
+
+	local cut: any = Flash.cutState
+	local npc: any = nil
+	if cut then
+		for _, car in ipairs(cars) do
+			if car.model == cut.model then npc = car break end
+		end
+	end
+
+	if not npc then
+		Flash.cutState = nil
+		local best = Flash.cutRange
+		for _, car in ipairs(cars) do
+			if car.v > -12 and car.ahead > (egoL + car.l) * 0.5 and car.ahead < best
+				and math.abs(car.rel) < (egoW + car.w) * 0.5 + 3 then
+				npc, best = car, car.ahead
+			end
+		end
+		if not npc then return nil end
+		local side = npc.rel > 0 and -1 or 1 -- sisi tempat kita sudah berada
+		local pass = (egoW + npc.w) * 0.5 + npc.margin
+		if not isFree(npc.rel + side * pass, npc) then
+			side = -side
+			if not isFree(npc.rel + side * pass, npc) then return nil end
+		end
+		cut = { model = npc.model, side = side, phase = "NEMPEL" }
+		Flash.cutState = cut
+	end
+
+	local pass = (egoW + npc.w) * 0.5 + npc.margin
+	local gap = npc.ahead - (egoL + npc.l) * 0.5
+	local closing = math.max(0, speed - npc.v)
+	local shift = 0
+
+	if cut.phase == "NEMPEL" then
+		-- titik tengah mobil kita sejajar sudut lampu belakang NPC
+		shift = npc.rel + cut.side * npc.w * 0.5
+		if gap <= closing * 0.07 + 4 then cut.phase = "POTONG" end
+	end
+
+	if cut.phase == "POTONG" then
+		shift = npc.rel + cut.side * pass
+		if not isFree(shift, npc) then
+			Flash.cutState = nil
+			return nil
+		end
+		if not cut.blinked then
+			cut.blinked = true
+			if math.abs(shift) <= Flash.maxBlink then
+				model:PivotTo(model:GetPivot() + right * shift) -- BLINK 1 frame
+				egoLat += shift
+				shift = 0
+			end
+		end
+		if npc.ahead < -(egoL + npc.l) * 0.5 - 2 then cut.phase = "MASUK" end
+	elseif cut.phase == "MASUK" then
+		-- potong masuk ke depan mobil yang baru dilewati
+		shift = npc.rel
+		if math.abs(shift) < 1 or npc.ahead < -60 or not isFree(shift, npc) then
+			Flash.cutState = nil
+			return nil
+		end
+	end
+
+	Flash.dodgeOffset = egoLat -- supaya logika rute lama lanjut dari posisi ini
+	statusText = "CUT-UP: " .. cut.phase
+	local lateral = math.clamp(shift * 12, -110, 110)
+	return (routeDir * math.max(speed, 60) + right * lateral).Unit
+end
+
+local function executeNoHesiActuation(
+	seat: VehicleSeat,
+	root: BasePart,
+	seatFwd: Vector3,
+	seatRight: Vector3,
+	egoForwardSpeed: number,
+	egoW: number,
+	targetFrac: number,
+	throttleCmd: number,
+	manualSteer: number,
+	dt: number
+)
+	local preset = StylePresets[Config.DrivingStyle]
+	-- Batasi lonjakan dt agar hitch/FPS drop tidak menghasilkan step kemudi ekstrem.
+	dt = math.clamp(dt, 1 / 240, 1 / 20)
+	local curVel = root.AssemblyLinearVelocity
+	local curVertY = curVel.Y
+
+	if manualSteer ~= 0 then
+		cleanupActuator()
+		seat.ThrottleFloat = math.clamp(throttleCmd, -1, 1)
+		seat.SteerFloat = manualSteer
+		syncAC6HudValues(throttleCmd, manualSteer)
+		return
+	end
+
+	local now = os.clock()
+	-- Nyangkut: hampir diam, ATAU nempel di belakang NPC dan jauh di bawah target
+	local glued = lidarFrontMinDist < 8 and egoForwardSpeed < Config.TargetSpeed * 0.5
+	Flash.stuckTime = (throttleCmd >= 0 and (egoForwardSpeed < 15 or glued)) and (Flash.stuckTime + dt) or 0
+	local crashed = throttleCmd > 0 and Flash.lastSpeed > 60
+		and egoForwardSpeed < Flash.lastSpeed * 0.7 and (Flash.lastSpeed - egoForwardSpeed) > 35
+	if Flash.crashRecovery and now >= Flash.recoverUntil and (crashed or Flash.stuckTime > 0.35) then
+		Flash.recoverUntil = now + 0.7
+		Flash.stuckTime = 0
+		Flash.recoverSpeed = Config.UnlimitedSpeed and math.max(Flash.lastSpeed, 200) or Config.TargetSpeed
+		-- Menghindar ke sisi yang lebih kosong
+		if math.abs(lidarLeftSideMin - lidarRightSideMin) > 3 then
+			Flash.recoverSide = (lidarLeftSideMin > lidarRightSideMin) and -1 or 1
+		else
+			Flash.recoverSide = (getCurrentEgoFrac() > 0.5) and -1 or 1
+		end
+	end
+	local recovering = now < Flash.recoverUntil
+	local recoverDir = (roadFwd + roadRight * Flash.recoverSide * 0.35).Unit
+
+	local speedGate = math.clamp(
+		(egoForwardSpeed - Config.MinSteerSpeed) / (Config.FullSteerSpeed - Config.MinSteerSpeed),
+		0,
+		1
+	)
+
+	-- NO-HESI melihat lebih jauh saat laju naik agar perpindahan jalur tidak mendadak.
+	local curveStrength = math.clamp(math.abs(roadA1) + math.abs(2 * roadA2 * math.max(40, egoForwardSpeed * 0.55)), 0, 0.42)
+	-- Horizon adaptif: lebih sigap saat kurva menguat, tetap stabil pada laju tinggi.
+	local curveLookBoost = 1 + math.clamp(curveStrength * 0.72, 0, 0.26)
+	-- Di lalu lintas padat, lihat sedikit lebih jauh agar jalur aman terbaca sebelum manuver.
+	local densityLookBoost = 1 + math.clamp(trafficDensity * 0.16, 0, 0.16)
+	local baseLook = math.clamp((egoForwardSpeed * preset.LookaheadScale + 14) * curveLookBoost * densityLookBoost, 24, 142)
+	local lookDist = primaryIsCutting
+			and math.clamp(math.min(math.max(28, primaryBlockerDist * 0.66), egoForwardSpeed * preset.CutLookaheadScale + 16), 24, 104)
+		or baseLook
+
+	lookDist = math.max(20, lookDist / (1 + math.abs(roadCurvature) * 180))
+	local targetLatOnRoad = sampleLaneX(targetFrac, lookDist, egoW)
+	local targetDirFlat = (roadFwd * lookDist + roadRight * targetLatOnRoad)
+	if targetDirFlat.Magnitude < 0.01 then
+		targetDirFlat = roadFwd
+	else
+		targetDirFlat = targetDirFlat.Unit
+	end
+
+	local rawAngle = angleBetweenXZ(seatFwd, targetDirFlat)
+	if math.abs(rawAngle) < 0.006 then
+		rawAngle = 0
+	end
+
+	local speedSteerScale = math.clamp(560 / math.max(560, egoForwardSpeed), 0.82, 1)
+	local curveSteerBoost = 1 + math.clamp(curveStrength * 2.35, 0, 0.88)
+	local maxAngle = (primaryIsCutting and preset.CutMaxAngle or preset.CruiseMaxAngle) * speedGate * speedSteerScale * curveSteerBoost
+	local clampedAngle = math.clamp(rawAngle, -maxAngle, maxAngle)
+
+	-- Prediksi yaw: redam sedikit sesuai putaran aktual supaya respons tajam tidak memantul.
+	local yawRateNow = root.AssemblyAngularVelocity:Dot(smoothedRoadNormal)
+	local yawDampingTime = math.clamp(0.011 + egoForwardSpeed * 0.000015, 0.011, 0.025)
+	local predictiveAngle = math.clamp(clampedAngle - yawRateNow * yawDampingTime, -maxAngle, maxAngle)
+
+	-- Slew limiter nonlinear: percepat saat error besar, perlambat dekat target.
+	local steerError = math.abs(predictiveAngle - smoothedSteerAngle)
+	local normalizedError = math.clamp(steerError / math.max(0.08, maxAngle), 0, 1)
+	local reactionBoost = 1 + 1.75 * normalizedError * normalizedError
+	local maxAngleStep = preset.SteerSlewRate * speedSteerScale * curveSteerBoost * reactionBoost * dt
+	smoothedSteerAngle += math.clamp(predictiveAngle - smoothedSteerAngle, -maxAngleStep, maxAngleStep)
+
+	local desiredFlatFwd = rotateVecY(seatFwd, smoothedSteerAngle).Unit
+	if recovering then
+		desiredFlatFwd = recoverDir
+		smoothedSteerAngle = 0
+	end
+	local routeDir, _, routeName = Flash.routeGuide(root.Position, seatFwd, egoForwardSpeed)
+	if routeDir then
+		desiredFlatFwd = routeDir
+		smoothedSteerAngle = 0
+	end
+
+	local rightVec = desiredFlatFwd:Cross(smoothedRoadNormal)
+	if rightVec.Magnitude < 0.001 then
+		rightVec = seatRight
+	else
+		rightVec = rightVec.Unit
+	end
+	local alignedFwd = smoothedRoadNormal:Cross(rightVec).Unit
+	local desiredSeatRot = CFrame.fromMatrix(Vector3.zero, rightVec, smoothedRoadNormal, -alignedFwd)
+
+	local seatToRootRot = seat.CFrame.Rotation:Inverse() * root.CFrame.Rotation
+	local desiredRootRot = desiredSeatRot * seatToRootRot
+
+	local dynamicResp = preset.AlignResp * (1 + math.clamp(curveStrength * 1.25, 0, 0.72))
+	local align = ensureActuator(root, dynamicResp)
+	align.MaxTorque = math.max(2.2e7, root.AssemblyMass * 42000)
+	local kinematicCap = math.max(12, (math.max(0, egoForwardSpeed) / 12) * 0.90)
+	local yawCap = preset.MaxYawRate * math.clamp(620 / math.max(620, egoForwardSpeed), 0.86, 1) * (1 + math.clamp(curveStrength * 1.45, 0, 0.55))
+	align.MaxAngularVelocity = math.max(0.25, math.min(yawCap, kinematicCap))
+	align.RigidityEnabled = preset.LatVelocityAssist >= 1 -- NO_HESI: bodi langsung ikut setir
+	align.CFrame = desiredRootRot
+
+	local activeSpeedTarget = speedTargetOverride or getConfiguredTargetSpeed()
+	local nextSpeed = egoForwardSpeed
+	if throttleCmd > 0 then
+		nextSpeed = math.min(activeSpeedTarget, egoForwardSpeed + preset.AccelRate * throttleCmd * dt)
+	elseif throttleCmd < 0 then
+		nextSpeed = math.max(Flash.brakeFloor, egoForwardSpeed + (Config.DrivingStyle == "NO_HESI" and 900 or 160) * throttleCmd * dt)
+	else
+		nextSpeed = (egoForwardSpeed > activeSpeedTarget)
+				and math.max(activeSpeedTarget, egoForwardSpeed - 16 * dt)
+			or egoForwardSpeed
+	end
+
+	local assistWeight = primaryIsCutting and preset.LatVelocityAssist or (preset.LatVelocityAssist * 0.55)
+	assistWeight *= math.clamp(340 / math.max(340, egoForwardSpeed), 0.72, 1)
+	local moveDir = (seatFwd * (1 - assistWeight * 0.45) + desiredFlatFwd * assistWeight)
+	if moveDir.Magnitude > 0.001 then
+		moveDir = moveDir.Unit
+	else
+		moveDir = desiredFlatFwd
+	end
+	if preset.LatVelocityAssist >= 1 then
+		moveDir = desiredFlatFwd -- arah laju langsung mengikuti setir (tanpa ngesot)
+	end
+	if recovering then
+		moveDir = recoverDir
+		nextSpeed = Flash.recoverSpeed
+		curVertY = math.min(curVertY, 5)
+		root.AssemblyAngularVelocity = Vector3.zero
+		throttleCmd = 1
+	end
+	if routeDir then
+		statusText = "RUTE: " .. (routeName :: string)
+	end
+	local cutDir: Vector3? = nil
+	if Config.DrivingStyle == "NO_HESI" and Config.Mode ~= "SIDE_FARM" and not recovering then
+		cutDir = Flash.cutUp(root, routeDir or roadFwd, seatFwd, egoW, cachedEgoL, egoForwardSpeed)
+	else
+		Flash.cutState = nil
+	end
+	if cutDir then
+		moveDir = cutDir
+	elseif routeDir then
+		moveDir = Flash.dodge(root, routeDir, seatFwd, egoW, egoForwardSpeed)
+	end
+	Flash.lastSpeed = nextSpeed
+	local finalHoriz = moveDir * nextSpeed
+
+	-- Anti terbang: kecepatan vertikal mengikuti kemiringan aspal
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.RespectCanCollide = true
+	local skip: { Instance } = { visualsFolder }
+	if cachedEgoModel then table.insert(skip, cachedEgoModel) end
+	if localPlayer.Character then table.insert(skip, localPlayer.Character) end
+	rayParams.FilterDescendantsInstances = skip
+	local ground = Workspace:Raycast(root.Position, Vector3.new(0, -30, 0), rayParams)
+	local airborne = true
+	if ground and ground.Normal.Y > 0.6 then
+		if Flash.rideHeight == 0 and egoForwardSpeed < 100 and math.abs(curVertY) < 3 then
+			Flash.rideHeight = ground.Distance
+		end
+		local ride = Flash.rideHeight > 0 and Flash.rideHeight or ground.Distance
+		airborne = ground.Distance > ride + 3
+		-- n . v = 0 artinya bergerak sejajar permukaan jalan
+		local slopeVy = -(ground.Normal.X * finalHoriz.X + ground.Normal.Z * finalHoriz.Z) / ground.Normal.Y
+		curVertY = airborne and math.min(curVertY, -40)
+			or (slopeVy + math.clamp((ride - ground.Distance) * 10, -40, 20))
+	else
+		curVertY = math.min(curVertY, 0)
+	end
+
+	-- Infinity tanpa batas angka, tapi tahan diri hanya saat berbahaya
+	if Config.UnlimitedSpeed then
+		local limit = math.huge
+		if math.abs(roadCurvature) > 0.0006 then
+			limit = math.max(250, math.sqrt(Flash.cornerGrip / math.abs(roadCurvature)))
+		end
+		local lEdge, rEdge = sampleCarriagewayAt(60)
+		if airborne or lEdge > 0 or rEdge < 0 or math.abs(lastEgoHeadingErr) > 0.45 then
+			limit = math.min(limit, 250) -- melayang / keluar jalur / mobil miring
+		end
+		if nextSpeed > limit then
+			nextSpeed = math.max(limit, egoForwardSpeed - 600 * dt)
+			finalHoriz = moveDir * nextSpeed
+			Flash.lastSpeed = nextSpeed
+		end
+	end
+
+	do
+		root.AssemblyLinearVelocity = Vector3.new(finalHoriz.X, curVertY, finalHoriz.Z)
+	end
+
+	local steerNorm = (maxAngle > 0.01) and math.clamp(-smoothedSteerAngle / maxAngle, -1, 1) or 0
+	seat.ThrottleFloat = math.clamp(throttleCmd, -1, 1)
+	seat.SteerFloat = steerNorm
+	syncAC6HudValues(throttleCmd, steerNorm)
+end
+
+-- ========================================================================
+-- 16. UPDATE VISUALISASI (PRIORITAS TERDEKAT 360° + 3D RAILS)
+-- ========================================================================
+local function updateVisuals(egoPos: Vector3, egoForwardSpeed: number, egoW: number)
+	-- === A. TELEMETRI ===
+	stAction.Text = statusText
+	if string.find(statusText, "REM") then
+		stAction.TextColor3 = Color3.fromRGB(255, 85, 85)
+	elseif string.find(statusText, "NO-HESI") or string.find(statusText, "HOLD") then
+		stAction.TextColor3 = Color3.fromRGB(0, 230, 255)
+	elseif string.find(statusText, "MANUAL") then
+		stAction.TextColor3 = Color3.fromRGB(255, 210, 75)
+	else
+		stAction.TextColor3 = Color3.fromRGB(100, 240, 150)
+	end
+
+	stLidar.Text = lidarStatusText
+	if lidarFrontMinDist < 75 or lidarLeftSideMin < 18 or lidarRightSideMin < 18 then
+		stLidar.TextColor3 = Color3.fromRGB(255, 95, 90)
+	elseif lidarFrontHitModel ~= nil or lidarRearMin < 28 then
+		stLidar.TextColor3 = Color3.fromRGB(255, 205, 75)
+	else
+		stLidar.TextColor3 = Color3.fromRGB(85, 245, 165)
+	end
+
+	stWall.Text = wallState.labelText
+	if wallState.mode == "CLEARED" then
+		stWall.TextColor3 = Color3.fromRGB(85, 245, 135)
+	elseif wallState.mode == "ACTIVE" then
+		stWall.TextColor3 = Color3.fromRGB(255, 95, 90)
+	elseif wallState.mode == "PREVIEW" then
+		stWall.TextColor3 = Color3.fromRGB(255, 200, 75)
+	else
+		stWall.TextColor3 = Color3.fromRGB(150, 165, 190)
+	end
+
+	stNext.Text = nextAdvisorText
+	if nextAdvisorState == "BLOCKED" then
+		stNext.TextColor3 = Color3.fromRGB(255, 85, 85)
+	elseif nextAdvisorState == "SWITCH" then
+		stNext.TextColor3 = Color3.fromRGB(255, 210, 75)
+	else
+		stNext.TextColor3 = Color3.fromRGB(95, 240, 145)
+	end
+
+	stCorridor.Text = string.format("%s | Marka:%d", rampRejectedText, detectedDashedCount)
+	stCorridor.TextColor3 = (rampRejectedText == "TOLAK JALAN SEPI!") and Color3.fromRGB(255, 200, 75)
+		or (npcCorridor.valid and Color3.fromRGB(105, 240, 165) or Color3.fromRGB(185, 200, 220))
+
+	stGap.Text = centerGapText
+	local radiusTxt = (math.abs(roadCurvature) > 5e-4)
+			and string.format("R:%dst", math.floor(1 / math.abs(roadCurvature)))
+		or "LURUS"
+	stCurve.Text = string.format("k:%.4f | %s | PCA:%d%%", roadCurvature, radiusTxt, math.floor(roadPCALinearity * 100))
+
+	local degErr = math.deg(lastEgoHeadingErr)
+	if math.abs(degErr) < 1.0 then
+		stAngle.Text = string.format("SEJAJAR (%.1f°)", math.abs(degErr))
+		stAngle.TextColor3 = Color3.fromRGB(95, 235, 145)
+	else
+		local sideTxt = (degErr > 0) and "KIRI" or "KANAN"
+		stAngle.Text = string.format("%.1f° %s dr Jln", math.abs(degErr), sideTxt)
+		stAngle.TextColor3 = Color3.fromRGB(120, 220, 255)
+	end
+
+	local displayTarget = Config.UnlimitedSpeed and "∞" or tostring(Config.TargetSpeed)
+	stSpeed.Text = string.format("%d / %s st/s", math.floor(egoForwardSpeed), displayTarget)
+	stSpeed.TextColor3 = (Config.UnlimitedSpeed or egoForwardSpeed >= Config.TargetSpeed * 0.92) and Color3.fromRGB(85, 245, 145) or Color3.fromRGB(240, 246, 255)
+
+	local dPct = math.floor(trafficDensity * 100)
+	stRoadLock.Text = string.format("%dst | %d%% | NPC:%d P:%d", detectedRoadWidth, dPct, npcCount, playerCarCount)
+	stRoadLock.TextColor3 = (trafficDensity < 0.30) and Color3.fromRGB(95, 235, 145)
+		or ((trafficDensity < 0.65) and Color3.fromRGB(255, 200, 75) or Color3.fromRGB(255, 90, 90))
+
+	-- === B. ROAD-UP RADAR 360° (MOBIL DI Y = 0.68) ===
+	local radarSpan = math.max(96, detectedRoadWidth * 1.85)
+	local function toRoadRadarPos(lat: number, long: number): (number, number, boolean)
+		local nx = 0.5 + ((lat - roadA0) / radarSpan)
+		local ny = 0.68 - (long / 250)
+		local inside = (nx > 0.03 and nx < 0.97 and ny > 0.03 and ny < 0.97)
+		return nx, ny, inside
+	end
+
+	local ex, ey = toRoadRadarPos(0, 0)
+	egoIcon.Position = UDim2.fromScale(math.clamp(ex, 0.08, 0.92), ey)
+	egoIcon.Rotation = math.clamp(-degErr, -65, 65)
+
+	for i = 1, 9 do
+		local d = (i - 3) * 24 -- Dari -48st di belakang sampai +144st di depan!
+		local lE, rE = sampleCarriagewayAt(math.max(0, d))
+		local lx, ly, lOk = toRoadRadarPos(lE, d)
+		leftEdgeDots[i].Visible = lOk
+		if lOk then
+			leftEdgeDots[i].Position = UDim2.fromScale(lx, ly)
+		end
+
+		local rx, ry, rOk = toRoadRadarPos(rE, d)
+		rightEdgeDots[i].Visible = rOk
+		if rOk then
+			rightEdgeDots[i].Position = UDim2.fromScale(rx, ry)
+		end
+	end
+
+	local usedM = 0
+	for _, mk in ipairs(detectedMarkas) do
+		if usedM >= #radarMarkaDots then
+			break
+		end
+		if mk.isDashed then
+			local mx, my, mOk = toRoadRadarPos(mk.d, mk.s)
+			if mOk then
+				usedM += 1
+				radarMarkaDots[usedM].Visible = true
+				radarMarkaDots[usedM].Position = UDim2.fromScale(mx, my)
+			end
+		end
+	end
+	for i = usedM + 1, #radarMarkaDots do
+		radarMarkaDots[i].Visible = false
+	end
+
+	local egoFrac = getCurrentEgoFrac()
+	local splitDist = primaryIsCutting and math.clamp(primaryBlockerDist + 14, 38, 95) or 56
+
+	for i = 1, 10 do
+		local d = i * 16
+		local curF: number
+		local isNextSeg = (d > splitDist)
+		if not isNextSeg then
+			curF = egoFrac + (primaryTargetFrac - egoFrac) * quintic(d / math.max(22, splitDist * 0.72))
+		else
+			local u = math.clamp((d - splitDist) / 56, 0, 1)
+			curF = primaryTargetFrac + (nextAdvisorFrac - primaryTargetFrac) * quintic(u)
+		end
+
+		local lat = sampleLaneX(curF, d, egoW)
+		local px, py, pOk = toRoadRadarPos(lat, d)
+		pathDots[i].Visible = pOk
+		if pOk then
+			pathDots[i].Position = UDim2.fromScale(px, py)
+			if primaryIsBlocked then
+				pathDots[i].BackgroundColor3 = Color3.fromRGB(255, 75, 80)
+			elseif isNextSeg then
+				pathDots[i].BackgroundColor3 = (nextAdvisorState == "BLOCKED") and Color3.fromRGB(255, 85, 85)
+					or ((nextAdvisorState == "SWITCH") and Color3.fromRGB(255, 210, 70) or Color3.fromRGB(85, 240, 140))
+			else
+				pathDots[i].BackgroundColor3 = Color3.fromRGB(0, 215, 255)
+			end
+		end
+	end
+
+	-- Urutkan kendaraan untuk radar & 3D tracker berdasarkan JARAK TERDEKAT dari mobil kita (360°)!
+	local prioritized: { TrackedVehicle } = table.clone(activeTargets)
+	table.sort(prioritized, function(a, b)
+		local policeA = string.find(string.upper(a.label), "POLICE", 1, true) ~= nil
+		local policeB = string.find(string.upper(b.label), "POLICE", 1, true) ~= nil
+		local scoreA = math.abs(a.bumperGap) + (a.isOncoming and 90 or 0) + (a.bumperGap < -20 and 45 or 0) - (policeA and 180 or 0)
+		local scoreB = math.abs(b.bumperGap) + (b.isOncoming and 90 or 0) + (b.bumperGap < -20 and 45 or 0) - (policeB and 180 or 0)
+		if a.model == lockedBlockerModel or a.model == wallState.model then
+			scoreA -= 1000
+		end
+		if b.model == lockedBlockerModel or b.model == wallState.model then
+			scoreB -= 1000
+		end
+		return scoreA < scoreB
+	end)
+
+	for i = 1, #radarBlips do
+		local blip = radarBlips[i]
+		local tr = prioritized[i]
+		if tr then
+			local bx, by, ok = toRoadRadarPos(tr.dLat, tr.dLong)
+			blip.frame.Visible = ok
+			if ok then
+				blip.frame.Position = UDim2.fromScale(bx, by)
+				if string.find(string.upper(tr.label), "POLICE", 1, true) then
+					blip.frame.BackgroundColor3 = Color3.fromRGB(255, 70, 35)
+					blip.tag.Text = "POLISI"
+				elseif tr.isOncoming then
+					blip.frame.BackgroundColor3 = Color3.fromRGB(115, 55, 65)
+					blip.tag.Text = "LAWAN"
+				elseif tr.model == lockedBlockerModel then
+					blip.frame.BackgroundColor3 = Color3.fromRGB(255, 70, 80)
+					blip.tag.Text = tr.laneZone
+				elseif tr.model == wallState.model then
+					blip.frame.BackgroundColor3 = Color3.fromRGB(255, 190, 55)
+					blip.tag.Text = tr.laneZone
+				elseif tr.isPlayer then
+					blip.frame.BackgroundColor3 = Color3.fromRGB(165, 95, 255)
+					blip.tag.Text = "P:" .. string.sub(tr.label, 1, 6)
+				elseif tr.threat == "HAZARD" or tr.threat == "OVERTAKE" then
+					blip.frame.BackgroundColor3 = Color3.fromRGB(255, 195, 55)
+					blip.tag.Text = string.format("%dst", math.floor(tr.bumperGap))
+				else
+					blip.frame.BackgroundColor3 = Color3.fromRGB(145, 160, 185)
+					blip.tag.Text = string.format("%dst", math.floor(tr.bumperGap))
+				end
+			end
+		else
+			blip.frame.Visible = false
+		end
+	end
+
+	-- === C. 3D VISUALS (PRIORITAS MOBIL TERDEKAT + MARKA + RAIL KUNING + PATH) ===
+	if not Config.Visual3D then
+        for _, rays in ipairs(npcRearRadarLines) do
+            rays.a.Transparency = 1
+            rays.b.Transparency = 1
+            rays.c.Transparency = 1
+        end
+		return
+	end
+
+	local used3D = 0
+    for _, rays in ipairs(npcRearRadarLines) do
+        rays.a.Transparency = 1
+        rays.b.Transparency = 1
+        rays.c.Transparency = 1
+    end
+	for _, tr in ipairs(prioritized) do
+		if used3D >= #worldTrackers then
+			break
+		end
+		if tr.dLong > -45 and tr.dLong < 240 and tr.model.Parent then
+			used3D += 1
+			local wt = worldTrackers[used3D]
+			local col = Color3.fromRGB(120, 215, 255)
+			if string.find(string.upper(tr.label), "POLICE", 1, true) then
+				col = Color3.fromRGB(255, 75, 40)
+			elseif tr.isOncoming then
+				col = Color3.fromRGB(140, 80, 95)
+			elseif tr.model == lockedBlockerModel then
+				col = Color3.fromRGB(255, 65, 75)
+			elseif tr.model == wallState.model then
+				col = Color3.fromRGB(255, 195, 55)
+			elseif tr.isPlayer then
+				col = Color3.fromRGB(175, 100, 255)
+			elseif tr.threat == "OVERTAKE" or tr.threat == "HAZARD" then
+				col = Color3.fromRGB(255, 195, 50)
+			end
+
+            -- Visual warning fan: 10 studs ke belakang NPC, melebar ke kiri/kanan.
+            local rays = npcRearRadarLines[used3D]
+            if tr.isPlayer then
+                -- Jangan tampilkan radar belakang milik mobil player lain.
+                rays.a.Transparency = 1
+                rays.b.Transparency = 1
+                rays.c.Transparency = 1
+            else
+                local npcCF = tr.model:GetPivot()
+                local npcFwd = Vector3.new(npcCF.LookVector.X, 0, npcCF.LookVector.Z)
+                if npcFwd.Magnitude < 0.01 then npcFwd = roadFwd else npcFwd = npcFwd.Unit end
+                local npcRight = npcFwd:Cross(Vector3.yAxis).Unit
+                local rear = tr.pos - npcFwd * (tr.length * 0.5 + 0.25) + Vector3.new(0, 1.0, 0)
+                local rearCenter = rear - npcFwd * 10
+                local rearLeft = rear - npcFwd * 8 - npcRight * 5
+                local rearRight = rear - npcFwd * 8 + npcRight * 5
+                local rayColor = (tr.threat == "HAZARD" or tr.threat == "OVERTAKE") and Color3.fromRGB(255, 65, 65)
+                    or Color3.fromRGB(255, 190, 55)
+                setNpcRadarLine(rays.a, rear, rearCenter, rayColor)
+                setNpcRadarLine(rays.b, rear, rearLeft, rayColor)
+                setNpcRadarLine(rays.c, rear, rearRight, rayColor)
+            end
+
+			wt.highlight.Adornee = tr.model
+			wt.highlight.FillColor = col
+			wt.highlight.OutlineColor = col
+			wt.highlight.Enabled = true
+
+			local adorneePart = tr.model.PrimaryPart or tr.model:FindFirstChildWhichIsA("BasePart", true)
+			if adorneePart then
+				wt.billboard.Adornee = adorneePart
+				wt.billboard.Enabled = true
+				local prefix = string.find(string.upper(tr.label), "POLICE", 1, true) and "[POLISI] "
+					or (tr.isOncoming and "[LAWAN] "
+					or (tr.model == wallState.model and ("[" .. tr.laneZone .. "] ") or "[NPC] "))
+				local ttcTxt = tr.isOncoming and "IGNORED"
+					or ((tr.ttc < 10) and string.format("TTC %.1fs", tr.ttc) or "AMAN")
+				wt.text.Text = string.format("%s%s\n%dst | %s", prefix, string.sub(tr.label, 1, 10), math.floor(tr.bumperGap), ttcTxt)
+				wt.text.TextColor3 = col
+			end
+		end
+	end
+	for i = used3D + 1, #worldTrackers do
+		worldTrackers[i].highlight.Enabled = false
+		worldTrackers[i].highlight.Adornee = nil
+		worldTrackers[i].billboard.Enabled = false
+		worldTrackers[i].billboard.Adornee = nil
+	end
+
+	local usedM3D = 0
+	for _, mk in ipairs(detectedMarkas) do
+		if usedM3D >= #markaDots3D then
+			break
+		end
+		if mk.isDashed and mk.s >= 0 and mk.s <= 125 then
+			usedM3D += 1
+			local md = markaDots3D[usedM3D]
+			md.Size = Vector3.new(math.clamp(mk.width + 0.25, 0.45, 1.4), 0.16, math.clamp(mk.length, 2.5, 14))
+			md.CFrame = CFrame.lookAt(Vector3.new(mk.pos.X, mk.pos.Y + 0.25, mk.pos.Z), Vector3.new(mk.pos.X, mk.pos.Y + 0.25, mk.pos.Z) + mk.dir)
+			md.Color = Color3.fromRGB(220, 245, 255)
+			md.Transparency = 0.48
+		end
+	end
+	for i = usedM3D + 1, #markaDots3D do
+		markaDots3D[i].Transparency = 1
+	end
+
+	local railSteps = { 0, 22, 44, 68, 94, 122, 150 }
+	for i = 1, #leftRail3D do
+		local sA = railSteps[i]
+		local sB = railSteps[i + 1]
+		local lA, rA, yA = sampleCarriagewayAt(sA)
+		local lB, rB, yB = sampleCarriagewayAt(sB)
+
+		local pLA = egoPos + roadFwd * sA + roadRight * lA
+		pLA = Vector3.new(pLA.X, yA + 0.35, pLA.Z)
+		local pLB = egoPos + roadFwd * sB + roadRight * lB
+		pLB = Vector3.new(pLB.X, yB + 0.35, pLB.Z)
+
+		local pRA = egoPos + roadFwd * sA + roadRight * rA
+		pRA = Vector3.new(pRA.X, yA + 0.35, pRA.Z)
+		local pRB = egoPos + roadFwd * sB + roadRight * rB
+		pRB = Vector3.new(pRB.X, yB + 0.35, pRB.Z)
+
+		local lenL = (pLB - pLA).Magnitude
+		leftRail3D[i].Size = Vector3.new(0.55, 0.16, math.max(1, lenL))
+		leftRail3D[i].CFrame = CFrame.lookAt((pLA + pLB) * 0.5, pLB)
+		leftRail3D[i].Transparency = 0.45
+
+		local lenR = (pRB - pRA).Magnitude
+		rightRail3D[i].Size = Vector3.new(0.55, 0.16, math.max(1, lenR))
+		rightRail3D[i].CFrame = CFrame.lookAt((pRA + pRB) * 0.5, pRB)
+		rightRail3D[i].Transparency = 0.45
+	end
+
+	local pathDists = { 14, 28, 42, 56, 72, 90, 110, 132 }
+	local prevPt = Vector3.new(egoPos.X, nearGroundY + 0.45, egoPos.Z)
+	for i = 1, #pathSegments3D do
+		local seg = pathSegments3D[i]
+		local d = pathDists[i]
+		local isNextSeg = (d > splitDist)
+		local curF: number
+		if not isNextSeg then
+			curF = egoFrac + (primaryTargetFrac - egoFrac) * quintic(d / math.max(22, splitDist * 0.72))
+		else
+			local u = math.clamp((d - splitDist) / 56, 0, 1)
+			curF = primaryTargetFrac + (nextAdvisorFrac - primaryTargetFrac) * quintic(u)
+		end
+
+		local lat, gY = sampleLaneX(curF, d, egoW)
+		local worldPt = egoPos + roadFwd * d + roadRight * lat
+		worldPt = Vector3.new(worldPt.X, gY + 0.45, worldPt.Z)
+
+		local segLen = (worldPt - prevPt).Magnitude
+		seg.Size = Vector3.new(Config.Enabled and 2.5 or 1.4, 0.18, math.max(1, segLen))
+		seg.CFrame = CFrame.lookAt((prevPt + worldPt) * 0.5, worldPt)
+		if primaryIsBlocked then
+			seg.Color = Color3.fromRGB(255, 70, 75)
+		elseif isNextSeg then
+			seg.Color = (nextAdvisorState == "BLOCKED") and Color3.fromRGB(255, 85, 85)
+				or ((nextAdvisorState == "SWITCH") and Color3.fromRGB(255, 210, 70) or Color3.fromRGB(85, 240, 140))
+		else
+			seg.Color = Color3.fromRGB(0, 215, 255)
+		end
+		seg.Transparency = Config.Enabled and 0.30 or 0.70
+		prevPt = worldPt
+	end
+end
+
+-- ========================================================================
+-- 16B. DENSE-TRAFFIC PREDICTIVE CUT-UP (FAN / LIGHT-CONE MATH)
+-- Uji seluruh koridor kandidat dengan prediksi posisi relatif NPC.
+-- Gas tetap penuh saat ada koridor yang terbukti aman; tidak memaksa
+-- pindah jalur bila semua koridor tertutup.
+-- ========================================================================
+local function evaluatePredictiveCutup(
+    egoSpeed: number,
+    egoW: number,
+    egoL: number,
+    preferredFrac: number
+): (number, boolean, number, string)
+    local speed = math.max(egoSpeed, 1)
+    local egoFrac = getCurrentEgoFrac()
+    local HORIZON = 2.6 -- detik ke depan
+
+    -- Time-To-Collision (detik) kalau mengambil lajur "frac"
+    local function laneTTC(frac: number): number
+        local first = HORIZON
+        for _, tr in ipairs(activeTargets) do
+            if tr.model.Parent and not Flash.isTailing(tr, egoW, egoL) then
+                -- Gerak relatif memanjang: |dLong + rv*t| < halfLong
+                local rv = tr.vLong - speed
+                local halfLong = (egoL + tr.length) * 0.5 + (Config.DrivingStyle == "NO_HESI" and 1.5 or 5.0)
+                local t1, t2 = 0, HORIZON
+                if math.abs(rv) > 0.5 then
+                    local ta = (-halfLong - tr.dLong) / rv
+                    local tb = (halfLong - tr.dLong) / rv
+                    t1, t2 = math.max(0, math.min(ta, tb)), math.min(HORIZON, math.max(ta, tb))
+                elseif math.abs(tr.dLong) >= halfLong then
+                    t2 = -1
+                end
+
+                if t2 >= t1 and t1 < first then
+                    -- Posisi NPC relatif terhadap lengkungan jalan + kecepatan pindah lajurnya
+                    local shift, slope = Flash.curve(tr.dLong)
+                    local offset = tr.dLat - shift
+                    local slide = math.clamp(tr.vLat - tr.vLong * slope, -30, 30)
+                    local halfWide = (egoW + tr.width) * 0.5 + (Config.DrivingStyle == "NO_HESI" and 0.5 or 1.6)
+
+                    for i = 0, 8 do
+                        local t = t1 + (t2 - t1) * i / 8
+                        local travel = speed * t
+                        local pathFrac = egoFrac + (frac - egoFrac) * quintic(t / (Config.DrivingStyle == "NO_HESI" and Flash.laneTime or 0.8))
+                        local egoOffset = sampleLaneX(pathFrac, travel, egoW) - (Flash.curve(travel))
+                        if math.abs(offset + slide * math.min(t, 1.2) - egoOffset) < halfWide then
+                            first = math.min(first, t)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        return first
+    end
+
+    local preferredTTC = laneTTC(preferredFrac)
+    if preferredTTC >= HORIZON then
+        return preferredFrac, false, math.huge, "PLANNER PATH CLEAR"
+    end
+
+    -- Lajur planner berisiko: cek semua lajur + celah di antaranya
+    local bestFrac, bestTTC, bestScore = preferredFrac, preferredTTC, -math.huge
+    for i = 0, 20 do
+        local frac = i / 20
+        local ttc = laneTTC(frac)
+        local score = ttc * 100 - math.abs(frac - egoFrac) * 30
+        if math.abs(frac - committedTargetFrac) < 0.08 then
+            score += 12 -- tahan pilihan sebelumnya biar tidak goyang
+        end
+        if score > bestScore then
+            bestFrac, bestTTC, bestScore = frac, ttc, score
+        end
+    end
+
+    if bestTTC >= HORIZON or bestTTC > 1.4 then
+        return bestFrac, true, bestTTC * speed, "PREDICTIVE CUT-UP"
+    end
+    if bestTTC > preferredTTC + 0.05 then
+        return bestFrac, false, bestTTC * speed, "DODGE"
+    end
+    return preferredFrac, false, 0, "NO SAFE CORRIDOR"
+end
+
+-- Saat padat: cari NPC terdekat di lajur kita, kembalikan kecepatannya kalau sudah terlalu dekat
+function Flash.followSpeed(egoSpeed: number, egoW: number): number?
+    local nearest = nil
+    for _, tr in ipairs(activeTargets) do
+        if not tr.isOncoming and tr.bumperGap > -2
+            and math.abs(tr.latFromMyLane) < (egoW + tr.width) * 0.5 + 1.0
+            and (not nearest or tr.bumperGap < nearest.bumperGap) then
+            nearest = tr
+        end
+    end
+    if not nearest then
+        return nil
+    end
+    local closing = math.max(0, egoSpeed - nearest.vLong)
+    if nearest.bumperGap > (closing * closing) / 1800 + closing * 0.1 + 20 then
+        return nil -- masih jauh, tetap gas
+    end
+    return math.max(40, nearest.vLong - ((nearest.bumperGap < 8) and 12 or 2))
+end
+
+-- ========================================================================
+-- 17. LOOP UTAMA REAL-TIME (HEARTBEAT — 360° RADAR & TEMBOK 60 HZ!)
+-- ========================================================================
+-- ========================================================================
+-- RADAR JALAN: mengikuti tikungan, tanjakan, dan jalur rute (update tiap frame)
+-- ========================================================================
+Flash.radarWidth = {}
+Flash.radarDots = { {}, {}, {} } -- 1 = tepi kiri, 2 = tepi kanan, 3 = jalur mobil
+for lane = 1, 3 do
+	for i = 1, 24 do
+		Flash.radarDots[lane][i] = makeVisualPart("FSD_RoadRadar_" .. lane .. "_" .. i, Color3.new(1, 1, 1), Enum.Material.Neon)
+	end
+end
+
+function Flash.hideRoadRadar()
+	for _, list in ipairs(Flash.radarDots) do
+		for _, part in ipairs(list) do
+			part.Transparency = 1
+		end
+	end
+end
+
+-- Titik sejauh "dist" di depan mengikuti rekaman rute (nil kalau di luar rute)
+function Flash.routeAhead(pos: Vector3, fwd: Vector3, dist: number): Vector3?
+	local here = Vector3.new(pos.X, 0, pos.Z)
+	for _, zone in ipairs(Flash.zones) do
+		local pts = zone.pts
+		local best, seg, at = 80, 0, here
+		for i = 1, #pts - 1 do
+			local ab = pts[i + 1] - pts[i]
+			local t = math.clamp((here - pts[i]):Dot(ab) / ab:Dot(ab), 0, 1)
+			local p = pts[i] + ab * t
+			if (here - p).Magnitude < best then
+				best, seg, at = (here - p).Magnitude, i, p
+			end
+		end
+		if seg > 0 and fwd:Dot((pts[seg + 1] - pts[seg]).Unit) > 0.5 then
+			local left = dist
+			for i = seg + 1, #pts do
+				local step = (pts[i] - at).Magnitude
+				if step >= left then
+					return at:Lerp(pts[i], left / step)
+				end
+				left -= step
+				at = pts[i]
+			end
+		end
+	end
+	return nil
+end
+
+function Flash.drawRoadRadar(egoPos: Vector3, fwd: Vector3, egoW: number, speed: number, targetFrac: number)
+	if not Config.Visual3D then
+		Flash.hideRoadRadar()
+		return
+	end
+	-- Garis lurus versi lama disembunyikan, sinar LiDAR dibuat tipis
+	for _, list in ipairs({ pathSegments3D, leftRail3D, rightRail3D }) do
+		for _, part in ipairs(list) do
+			part.Transparency = 1
+		end
+	end
+	for _, part in ipairs(lidarLines3D) do
+		part.Transparency = math.max(part.Transparency, 0.8)
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	local skip: { Instance } = { visualsFolder }
+	if cachedEgoModel then table.insert(skip, cachedEgoModel) end
+	for _, tr in ipairs(activeTargets) do
+		table.insert(skip, tr.model) -- mobil dihitung terpisah, bukan sebagai tembok
+	end
+	params.FilterDescendantsInstances = skip
+
+	local reach = math.clamp(speed * 1.2, 110, 320)
+	local flow = os.clock() * 2.2
+	local prev: { Vector3? } = {}
+	local lastY = nearGroundY
+
+	for i = 0, 24 do
+		local d = 8 + reach * i / 24
+		local routePos = Flash.routeAhead(egoPos, fwd, d)
+		local points: { Vector3 }
+		if routePos then
+			local nextPos = Flash.routeAhead(egoPos, fwd, d + 6) or (routePos + fwd * 6)
+			local side = (nextPos - routePos):Cross(Vector3.yAxis)
+			side = (side.Magnitude > 0.01) and side.Unit or roadRight
+			points = { routePos - side * 7, routePos + side * 7, routePos }
+		else
+			local base = egoPos + roadFwd * d
+			points = {
+				base + roadRight * (sampleLaneX(0, d, egoW)),
+				base + roadRight * (sampleLaneX(1, d, egoW)),
+				base + roadRight * (sampleLaneX(targetFrac, d, egoW)),
+			}
+		end
+
+		local hit = Workspace:Raycast(Vector3.new(points[3].X, lastY + 25, points[3].Z), Vector3.new(0, -60, 0), params)
+		if hit then
+			lastY = hit.Position.Y
+		end
+
+		-- Lebar radar: menyempit di dekat mobil samping dan tembok
+		local across = points[2] - points[1]
+		across = Vector3.new(across.X, 0, across.Z)
+		if across.Magnitude > 1 then
+			local side = across.Unit
+			local forward = Vector3.yAxis:Cross(side)
+			local centre = Vector3.new(points[3].X, lastY, points[3].Z)
+			local leftW = math.max(1.5, math.abs((points[3] - points[1]):Dot(side)))
+			local rightW = math.max(1.5, math.abs((points[2] - points[3]):Dot(side)))
+			leftW = math.min(leftW, Flash.wallDist(centre, -side, 20, params) - 1)
+			rightW = math.min(rightW, Flash.wallDist(centre, side, 20, params) - 1)
+			for _, tr in ipairs(activeTargets) do
+				if tr.model.Parent then
+					local rel = tr.model:GetPivot().Position - centre
+					-- pengaruh mobil memudar halus di depan dan belakangnya
+					local gap = math.abs(rel:Dot(forward)) - tr.length * 0.5
+					local near = math.clamp(1 - gap / 18, 0, 1)
+					if near > 0 then
+						local lat = rel:Dot(side)
+						local free = math.abs(lat) - tr.width * 0.5 - 0.8
+						if lat < 0 then
+							leftW += (math.min(leftW, free) - leftW) * near
+						else
+							rightW += (math.min(rightW, free) - rightW) * near
+						end
+					end
+				end
+			end
+			leftW = math.max(leftW, 1)
+			rightW = math.max(rightW, 1)
+			local old = Flash.radarWidth[i] or Vector2.new(leftW, rightW)
+			local smooth = old:Lerp(Vector2.new(leftW, rightW), 0.35)
+			Flash.radarWidth[i] = smooth
+			points[1] = centre - side * smooth.X
+			points[2] = centre + side * smooth.Y
+		end
+
+		-- Gelombang cahaya berjalan ke depan
+		local wave = 0.5 + 0.5 * math.sin((i / 5 - flow) * math.pi * 2)
+		local danger = lidarFrontMinDist < 120 and d >= lidarFrontMinDist - 10
+		local col = danger and Color3.fromRGB(255, 70, 90)
+			or Color3.fromHSV(0.5 + 0.28 * (i / 24), 0.75, 1)
+
+		for lane = 1, 3 do
+			local p = Vector3.new(points[lane].X, lastY + 0.3, points[lane].Z)
+			local from = prev[lane]
+			if i > 0 and from and (p - from).Magnitude > 0.2 then
+				local part = Flash.radarDots[lane][i]
+				local width = (lane == 3) and (0.8 + wave * 1.4) or (0.25 + wave * 0.3)
+				part.Size = Vector3.new(width, 0.12, (p - from).Magnitude * ((lane == 3) and 0.6 or 0.95))
+				part.CFrame = CFrame.lookAt((from + p) * 0.5, p)
+				part.Color = col
+				part.Transparency = math.clamp(0.65 - wave * 0.5 + (i / 24) * 0.3, 0.1, 0.95)
+			end
+			prev[lane] = p
+		end
+	end
+end
+
+local registryAccum = 1.0
+local markaScanAccum = 1.0
+local roadScanAccum = 1.0
+local uiAccum = 0.0
+
+RunService.Heartbeat:Connect(function(dt: number)
+	local seat, carModel, root = getEgoVehicle()
+	if not seat or not root then
+		cleanupActuator()
+		hideAll3DVisuals()
+		Flash.hideRoadRadar()
+		cachedEgoModel = nil
+		roadFrameReady = false
+		hasLockedMainRoad = false
+		uiAccum += dt
+		if uiAccum >= 0.12 then
+			uiAccum = 0
+			stAction.Text = Config.Enabled and "DUDUK DI MOBIL!" or "STANDBY"
+			stSpeed.Text = "0 st/s"
+		end
+		return
+	end
+
+	local seatCF = seat.CFrame
+	local seatFwd = Vector3.new(seatCF.LookVector.X, 0, seatCF.LookVector.Z)
+	if seatFwd.Magnitude < 0.01 then
+		return
+	end
+	seatFwd = seatFwd.Unit
+	local seatRight = seatFwd:Cross(Vector3.yAxis).Unit
+	local egoPos = seatCF.Position
+
+	if carModel ~= cachedEgoModel then
+		cachedEgoModel = carModel
+		local w, l = getAccurateCarGeometry(carModel)
+		cachedEgoW = w
+		cachedEgoL = l
+		hasLockedMainRoad = false
+		resetRoadFrame(egoPos, seatFwd)
+	end
+
+	if not roadFrameReady then
+		resetRoadFrame(egoPos, seatFwd)
+	end
+
+	local curVel = root.AssemblyLinearVelocity
+	local horizVel = Vector3.new(curVel.X, 0, curVel.Z)
+	local egoSpeedAlongRoad = horizVel:Dot(roadFwd)
+	local egoForwardSpeed = (egoSpeedAlongRoad >= -1) and horizVel.Magnitude or 0
+	local lookahead = math.clamp(math.max(egoForwardSpeed, 45) * 4.8, 300, 1200)
+
+	registryAccum += dt
+	if registryAccum >= 0.12 then
+		registryAccum = 0
+		refreshVehicleRegistry(egoPos, roadFwd, carModel)
+	end
+
+	updateVehicleTrackers(egoPos, egoForwardSpeed, carModel, lookahead)
+
+	markaScanAccum += dt
+	if markaScanAccum >= 0.08 then
+		markaScanAccum = 0
+		scanMapDashedMarkings(egoPos, carModel)
+	end
+
+	roadScanAccum += dt
+	if roadScanAccum >= 0.04 then
+		local scanDt = roadScanAccum
+		roadScanAccum = 0
+		updateWorldRoadFrame(egoPos, seatFwd, egoSpeedAlongRoad, carModel, scanDt)
+	end
+
+	-- 1. Update 360° Surround Radar & LiDAR (60 Hz + Physical Raycast Backup!)
+	updateSurroundLidar360(egoPos, seatFwd, cachedEgoW, cachedEgoL, carModel)
+
+	-- 2. Planner Strict Nearest-First + No-Hesi + Tembok Virtual
+	local manualSteer = Config.Enabled and getManualSteerInput() or 0
+	local targetFrac, throttleCmd, decision = planNoHesiLidarCutUp(seatFwd, egoForwardSpeed, cachedEgoW, cachedEgoL, manualSteer)
+
+    -- Dense-traffic cut-up: ganti target hanya bila koridor planner diprediksi
+    -- bertabrakan dan ada jalur alternatif yang lolos pemeriksaan 2D multi-sampel.
+    if Config.Enabled and manualSteer == 0 and egoForwardSpeed > 24 then
+        local cutFrac, didCut, cutGap, cutReason = evaluatePredictiveCutup(
+            egoForwardSpeed, cachedEgoW, cachedEgoL, targetFrac
+        )
+        if didCut then
+            targetFrac = cutFrac
+            primaryTargetFrac = cutFrac
+            committedTargetFrac = cutFrac
+            nextAdvisorFrac = cutFrac
+            primaryIsCutting = true
+            primaryIsBlocked = false
+            primaryBlockerDist = math.clamp(cutGap, 60, 1000)
+            speedTargetOverride = getConfiguredTargetSpeed()
+            throttleCmd = 1.0
+            decision = string.format("DENSE CUT-UP FULL GAS | CLEAR %.0fst", cutGap)
+        elseif cutReason == "DODGE" then
+            targetFrac = cutFrac
+            primaryTargetFrac = cutFrac
+            committedTargetFrac = cutFrac
+            primaryIsCutting = true
+            primaryBlockerDist = math.clamp(cutGap, 40, 1000)
+            primaryIsBlocked = false
+            decision = "SATSET: CELAH TERPANJANG"
+        elseif cutReason == "NO SAFE CORRIDOR" then
+            decision = "PADAT: GAS, CARI CELAH"
+            local follow = (not Flash.noBrake) and Flash.followSpeed(egoForwardSpeed, cachedEgoW) or nil
+            if follow then
+                Flash.brakeFloor = follow
+                throttleCmd = -1.0
+                targetFrac = getCurrentEgoFrac()
+                primaryTargetFrac = targetFrac
+                primaryIsCutting = false
+                primaryIsBlocked = true
+                decision = "PADAT: TAHAN LAJUR, IKUTI NPC"
+            end
+        end
+    end
+
+	-- Tanpa rem: semua perintah rem otomatis diganti gas penuh
+	if Flash.noBrake and Config.DrivingStyle == "NO_HESI" and manualSteer == 0 and throttleCmd < 1
+		and egoForwardSpeed < getConfiguredTargetSpeed() then
+		throttleCmd = 1.0
+		decision = "SATSET: FULL GAS"
+	end
+
+	if Config.DrivingStyle == "FSD" and manualSteer == 0 and math.abs(roadCurvature) > 0.0008 then
+		local limit = math.max(90, math.sqrt(220 / math.abs(roadCurvature)))
+		speedTargetOverride = math.min(speedTargetOverride or getConfiguredTargetSpeed(), limit)
+		if egoForwardSpeed > limit + 8 and throttleCmd > -0.4 then
+			Flash.brakeFloor = limit
+			throttleCmd = -0.4
+			decision = string.format("FSD: TIKUNGAN %d st/s", math.floor(limit))
+		end
+	end
+
+	-- 3. Render 360° Surround Radar (Halo Ring + 20 Sinar) + Tembok Virtual (60 Hz Instan!)
+	renderSurroundRadarAndWallInstant(egoPos, seatFwd, cachedEgoW, cachedEgoL)
+
+	if Config.Enabled then
+		statusText = decision
+		executeNoHesiActuation(seat, root, seatFwd, seatRight, egoForwardSpeed, cachedEgoW, targetFrac, throttleCmd, manualSteer, dt)
+	else
+		statusText = "MANUAL (" .. decision .. ")"
+		lockedBlockerModel = nil
+		lockedPassSide = 0
+		Flash.cutState = nil
+		cleanupActuator()
+	end
+
+	uiAccum += dt
+	if uiAccum >= 0.04 then
+		uiAccum = 0
+		updateVisuals(egoPos, egoForwardSpeed, cachedEgoW)
+	end
+	Flash.drawRoadRadar(egoPos, seatFwd, cachedEgoW, egoForwardSpeed, targetFrac)
+end)
+
+refreshButtons()
+
+-- Matikan supervisor rem versi lama kalau masih menempel dari eksekusi sebelumnya
+pcall(function()
+	RunService:UnbindFromRenderStep("TESLA_FSD_HIGH_SPEED_SAFETY_SUPERVISOR")
+end)
